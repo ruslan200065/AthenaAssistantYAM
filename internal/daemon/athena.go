@@ -26,7 +26,7 @@ func (d *Daemon) athenaSettings() Settings {
 // first turn is a normal wake turn; every reply with listen=true opens a
 // follow-up window on the same gateway session, with the stock listen sound
 // and the LED animation again, until the core ends the dialogue.
-func (d *Daemon) runAthena(ctx context.Context) error {
+func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	if !d.athenaMu.TryLock() {
 		return errAthenaBusy
 	}
@@ -133,7 +133,11 @@ func (d *Daemon) runAthena(ctx context.Context) error {
 		_ = sess.EndConversation(context.Background(), 0)
 		return nil
 	}
-	log.Printf("athena: captured %.1f s, sending to gateway", float64(len(pcm))/float64(16000))
+	if len(wakePre) > 0 {
+		pcm = append(append([]int16(nil), wakePre...), pcm...)
+	}
+	log.Printf("athena: captured %.1f s (+%.0f ms pre-roll), sending to gateway",
+		float64(len(pcm))/float64(16000), float64(len(wakePre))*1000/16000)
 
 	startThinking()
 	reply, err := sess.SendTurn(ctx, pcm)

@@ -210,7 +210,7 @@ func (d *Daemon) Handler() http.Handler {
 	mux.HandleFunc("GET /api/stream", d.serveAudio)
 	mux.HandleFunc("POST /api/listen", func(w http.ResponseWriter, r *http.Request) {
 		go func() {
-			if err := d.runAthena(context.Background()); err != nil {
+			if err := d.runAthena(context.Background(), nil); err != nil {
 				log.Printf("listen: %v", err)
 			}
 		}()

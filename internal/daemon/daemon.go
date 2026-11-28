@@ -77,6 +77,7 @@ type Hit struct {
 	Actions []string  `json:"actions,omitempty"`
 	Error   string    `json:"error,omitempty"`
 	audio   []int16
+	wakePre []int16 // raw audio immediately before the wake hit
 }
 
 type Daemon struct {
@@ -97,6 +98,7 @@ type Daemon struct {
 	detWords    []string // word id per detector model
 	paused      int      // >0 while enrolling: no detection
 	ring        *ring
+	rawRing     *ring // unamplified pre-roll, takes the same wake snapshot
 	level       float64       // dBFS of the last chunk
 	micLevelVal atomic.Uint32 // 0..1000, used by the listening LED animation
 	audioOK     bool
@@ -156,7 +158,13 @@ type trainState struct {
 	Done   string  `json:"done,omitempty"` // id of the last trained word
 }
 
-const ringSecs = 12
+const (
+	ringSecs = 12
+	// Keep the 300 ms that led up to the wake hit. It is added to the first
+	// gateway turn so the recognizer hears the end of the wake word instead of
+	// starting on a hard cut.
+	wakePreRollSamples = kws.SampleRate * 3 / 10
+)
 
 func envOr(name, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
@@ -169,7 +177,11 @@ func New(opt Options) (*Daemon, error) {
 	if err := os.MkdirAll(filepath.Join(opt.DataDir, "words"), 0o755); err != nil {
 		return nil, err
 	}
-	d := &Daemon{opt: opt, ring: newRing(ringSecs * kws.SampleRate)}
+	d := &Daemon{
+		opt:     opt,
+		ring:    newRing(ringSecs * kws.SampleRate),
+		rawRing: newRing(wakePreRollSamples),
+	}
 	d.audioPort, d.alicedPort = quasar.Ports(opt.QuasarCfg)
 	d.startListen = func(word string) error { return quasar.CallAlice(d.alicedPort, quasar.StartConversation, word) }
 	d.settings = Settings{
@@ -386,6 +398,7 @@ func (d *Daemon) onAudio(raw []int16) {
 	d.level = 10*math.Log10(e/float64(max(len(pcm), 1))+1e-9) - 90.3 // dBFS
 	d.audioOK, d.audioErr = true, ""
 	d.ring.write(pcm)
+	d.rawRing.write(raw)
 	if c := d.capture; c != nil {
 		c.buf = append(c.buf, pcm...)
 		if len(c.buf) >= c.want {
@@ -436,6 +449,7 @@ func (d *Daemon) onAudio(raw []int16) {
 func (d *Daemon) recordHit(id string, score float32) *Hit {
 	h := &Hit{Word: id, Name: d.wordName(id), Score: score, At: time.Now()}
 	h.audio = d.ring.last(3 * kws.SampleRate)
+	h.wakePre = d.rawRing.last(wakePreRollSamples)
 	h.Actions = d.actionsFor(id)
 	for _, a := range h.Actions {
 		if a == actAlice || a == actAthena {

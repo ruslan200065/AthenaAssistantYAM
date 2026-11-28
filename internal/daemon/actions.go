@@ -91,7 +91,7 @@ func (d *Daemon) fireActions(h *Hit, actions []string) {
 		switch a {
 		case actAthena:
 			go func() {
-				if err := d.runAthena(context.Background()); err != nil {
+				if err := d.runAthena(context.Background(), h.wakePre); err != nil {
 					log.Printf("action athena: %v", err)
 					d.setHitError(h, err.Error())
 				}
