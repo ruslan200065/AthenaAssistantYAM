@@ -77,6 +77,13 @@ func (d *Daemon) runAthena(ctx context.Context) error {
 	defer stopListening()
 	defer stopThinking()
 
+	// Give feedback before touching the network. Opening the WebSocket to a
+	// remote core used to take 0.4–1.4 s, and the wake chime only started after
+	// that, which made the wake word feel delayed. The chime is local and short;
+	// it runs while the gateway session is being opened.
+	startListening()
+	d.playSound(ctx, lc, "wake")
+
 	gw := gateway.New(cfg.AthenaURL, cfg.AthenaToken)
 	sess, err := gw.Open(ctx)
 	if err != nil {
@@ -84,9 +91,6 @@ func (d *Daemon) runAthena(ctx context.Context) error {
 		return err
 	}
 	defer sess.Close()
-
-	startListening()
-	d.playSound(ctx, lc, "wake")
 
 	// Open the utterance before capturing: listen.ack carries
 	// wait_for_speech_seconds, so the microphone stays open exactly as long as
