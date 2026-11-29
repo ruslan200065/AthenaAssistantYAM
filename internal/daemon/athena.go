@@ -1,4 +1,4 @@
-package daemon
+﻿package daemon
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/wav"
 )
 
-var errAthenaBusy = errors.New("athena: предыдущий запрос ещё выполняется")
+var errAthenaBusy = errors.New("athena: РїСЂРµРґС‹РґСѓС‰РёР№ Р·Р°РїСЂРѕСЃ РµС‰С‘ РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ")
 
 // athenaSettings returns a snapshot safe to use outside d.mu.
 func (d *Daemon) athenaSettings() Settings {
@@ -34,6 +34,12 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 
 	cfg := d.athenaSettings()
 	lc := luna.New(cfg.LunaURL)
+
+	// Buffer the microphone from the wake moment. The core's listen.ack is a
+	// round trip to the server, and speech that happens during it must not be
+	// lost: without the tap a short phrase arrives as silence.
+	tap := d.beginTap()
+	defer tap.close()
 
 	// Athena owns the ring for the whole turn: the music animation yields at
 	// once, and the panel is cleared before they are allowed back.
@@ -78,11 +84,13 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	defer stopThinking()
 
 	// Give feedback before touching the network. Opening the WebSocket to a
-	// remote core used to take 0.4–1.4 s, and the wake chime only started after
+	// remote core used to take 0.4вЂ“1.4 s, and the wake chime only started after
 	// that, which made the wake word feel delayed. The chime is local and short;
 	// it runs while the gateway session is being opened.
 	startListening()
-	d.playSound(ctx, lc, "wake")
+	// No wake chime: the LED animation already confirms the wake word, and the
+	// microphone is open from this very moment. Quasar also gives wake feedback
+	// with light only. A chime here would sit inside the captured phrase.
 
 	gw := gateway.New(cfg.AthenaURL, cfg.AthenaToken)
 	sess, err := gw.Open(ctx)
@@ -118,7 +126,7 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	maxCmd := wakeSettle + waitFor + maxSpeech
 	log.Printf("athena: waiting up to %.0f s for speech (ack)", waitFor.Seconds())
 
-	pcm, err := d.captureCommand(ctx, maxCmd, wakeSettle, waitFor, d.setMicLevel)
+	pcm, err := d.captureCommand(ctx, tap, maxCmd, wakeSettle, waitFor, d.setMicLevel)
 	stopListening()
 	if err != nil {
 		_ = sess.AbortTurn(context.Background())
@@ -191,6 +199,9 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 		convID := reply.ConversationID
 		startListening()
 		listenFor := d.playSound(ctx, lc, "listen")
+		// Start buffering before the round trip, like the first turn: the answer
+		// may continue the sentence without waiting for the ack.
+		tap := d.beginTap()
 
 		var ack *gateway.Ack
 		if newTurn {
@@ -199,6 +210,7 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 			ack, err = sess.BeginTurn(ctx, true, convID)
 		}
 		if err != nil {
+			tap.close()
 			stopListening()
 			if isWakeLost(err) {
 				d.wakeLost(ctx, cfg)
@@ -223,7 +235,8 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 		log.Printf("athena: listening for follow-up (%.0f s, ack)", waitFor.Seconds())
 
 		settle := settleFor(listenFor)
-		pcm, err = d.captureCommand(ctx, maxCmd, settle, waitFor, d.setMicLevel)
+		pcm, err = d.captureCommand(ctx, tap, maxCmd, settle, waitFor, d.setMicLevel)
+		tap.close()
 		stopListening()
 		if err != nil {
 			_ = sess.AbortTurn(context.Background())
@@ -270,8 +283,8 @@ func wantsFollowUp(text string) bool {
 		return true
 	}
 	for _, phrase := range []string{
-		"говорите", "скажите", "слушаю", "я здесь",
-		"чем могу помочь", "что нужно", "что-нибудь ещё", "продолжайте",
+		"РіРѕРІРѕСЂРёС‚Рµ", "СЃРєР°Р¶РёС‚Рµ", "СЃР»СѓС€Р°СЋ", "СЏ Р·РґРµСЃСЊ",
+		"С‡РµРј РјРѕРіСѓ РїРѕРјРѕС‡СЊ", "С‡С‚Рѕ РЅСѓР¶РЅРѕ", "С‡С‚Рѕ-РЅРёР±СѓРґСЊ РµС‰С‘", "РїСЂРѕРґРѕР»Р¶Р°Р№С‚Рµ",
 	} {
 		if strings.Contains(t, phrase) {
 			return true
@@ -314,14 +327,14 @@ func (d *Daemon) AskAthena(ctx context.Context, text string) error {
 	defer d.athenaMu.Unlock()
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return errors.New("athena: пустой текст")
+		return errors.New("athena: РїСѓСЃС‚РѕР№ С‚РµРєСЃС‚")
 	}
 	return d.askAthena(ctx, d.athenaSettings(), text)
 }
 
 func (d *Daemon) askAthena(ctx context.Context, cfg Settings, text string) error {
 	if cfg.AthenaURL == "" || cfg.AthenaToken == "" {
-		return errors.New("athena: укажите URL и токен устройства")
+		return errors.New("athena: СѓРєР°Р¶РёС‚Рµ URL Рё С‚РѕРєРµРЅ СѓСЃС‚СЂРѕР№СЃС‚РІР°")
 	}
 	ac := athena.New(cfg.AthenaURL, cfg.AthenaToken)
 	resp, err := ac.Ask(ctx, text)

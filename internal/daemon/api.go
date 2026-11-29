@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/kws"
+	"github.com/ruslan200065/AthenaAssistantYAM/internal/quasar"
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/wav"
 )
 
@@ -112,6 +114,24 @@ func (d *Daemon) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, d.state())
+	})
+	// GET /api/audio-probe samples every channel maind publishes for three
+	// seconds and reports the RMS of each, so a silent channel is obvious.
+	mux.HandleFunc("GET /api/audio-probe", func(w http.ResponseWriter, r *http.Request) {
+		secs, _ := strconv.Atoi(r.URL.Query().Get("seconds"))
+		if secs <= 0 || secs > 10 {
+			secs = 3
+		}
+		levels, err := quasar.ProbeChannels(r.Context(), d.audioPort, time.Duration(secs)*time.Second)
+		db := make(map[string]float64, len(levels))
+		for name, rms := range levels {
+			db[name] = math.Round(20*math.Log10(rms+1e-9)*10) / 10
+		}
+		out := map[string]any{"seconds": secs, "rms": levels, "dBFS": db}
+		if err != nil {
+			out["error"] = err.Error()
+		}
+		writeJSON(w, out)
 	})
 	mux.HandleFunc("POST /api/words/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -237,8 +257,8 @@ func (d *Daemon) Handler() http.Handler {
 		}
 		if req.Channel != nil {
 			c := strings.TrimSpace(*req.Channel)
-			if c != "vqe_0" && c != "vqe_bnr" {
-				httpErr(w, errors.New("канал должен быть vqe_0 или vqe_bnr"))
+			if !validChannel(c) {
+				httpErr(w, errors.New("неизвестный аудиоканал: vqe_gain, vqe_0, vqe_bnr, raw_mic_0…3"))
 				return
 			}
 		}
@@ -437,6 +457,18 @@ func (d *Daemon) hit(n string) *Hit {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(v)
+}
+
+// validChannel accepts the audio channels the station actually serves.
+// vqe_0/vqe_bnr are silent outside a native Alice dialog, vqe_gain carries the
+// same VQE output with gain applied and is the only live one in idle.
+func validChannel(c string) bool {
+	switch c {
+	case "vqe_gain", "vqe_0", "vqe_bnr",
+		"raw_mic_0", "raw_mic_1", "raw_mic_2", "raw_mic_3":
+		return true
+	}
+	return false
 }
 
 func httpErr(w http.ResponseWriter, err error) {

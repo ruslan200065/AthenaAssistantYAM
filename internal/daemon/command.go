@@ -3,7 +3,10 @@ package daemon
 import (
 	"context"
 	"errors"
+	"log"
 	"math"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/kws"
@@ -11,12 +14,13 @@ import (
 
 var errNoAudio = errors.New("athena: нет аудио со станции")
 
-// wakeSettle covers the audible part of wake.pcm. The file is 1.37 s long,
-// but the chime itself ends around 0.4 s and its tail drops below the VAD
-// threshold around 0.8 s. Waiting for the whole file made the detector miss
-// commands spoken right after the chime; stopping too early made the tail
-// count as speech.
-const wakeSettle = 800 * time.Millisecond
+// wakeSettle covers only the very start of the capture tap. The station used
+// to ignore 800 ms after the wake word, which is exactly where a request
+// spoken in one breath begins ("Афина, включи свет"): the command lost its
+// first syllable and the recognizer got a tail. Quasar does not do this: it
+// subscribes 80 ms *before* the spotter fires and streams everything. We keep
+// the same idea — a small tail guard, no dead window.
+const wakeSettle = 80 * time.Millisecond
 
 // settleFor covers the follow-up chime plus a little tail.
 func settleFor(sound time.Duration) time.Duration {
@@ -27,33 +31,145 @@ func settleFor(sound time.Duration) time.Duration {
 	return s
 }
 
-// captureCommand waits for one spoken command after a wake hit. It listens to
-// the unamplified microphone bus, so cloud STT gets clean 16-bit PCM; the
-// detector's gain is applied only for VAD decisions. settle covers the wake
-// chime: audio during it is ignored so the chime is not mistaken for speech
-// and is not sent to the recognizer. Returns nil when nobody speaks.
-func (d *Daemon) captureCommand(ctx context.Context, max, settle, waitFor time.Duration, onLevel func(float64)) ([]int16, error) {
+// captureTap buffers the microphone from the wake moment until the network turn
+// is ready. The core's listen.ack takes a round trip over the internet; without
+// this tap the first half second of speech is lost and a short phrase arrives
+// as silence.
+type captureTap struct {
+	d     *Daemon
+	ch    chan []int16
+	gain  float64
+	start time.Time
+
+	mu  sync.Mutex
+	buf []int16
+}
+
+const tapMaxSamples = 16000 * 10 // ten seconds is plenty
+
+func (d *Daemon) beginTap() *captureTap {
+	d.mu.Lock()
+	gain := d.settings.Gain
+	d.mu.Unlock()
+	if gain <= 0 {
+		gain = 1
+	}
+	t := &captureTap{d: d, ch: d.rawAudio.add(256), gain: gain, start: time.Now()}
+	// Quasar subscribes a little before the spotter fires; we cannot, but we can
+	// keep a rolling history of the raw stream and start the command with it.
+	// Without this the first word after "Афина" is lost: the user says the whole
+	// request while the wake word is still being confirmed.
+	if preroll := d.recentRaw(kws.SampleRate * 3 / 2); len(preroll) > 0 {
+		t.buf = append(t.buf, amplify(preroll, gain)...)
+		t.start = time.Now().Add(-time.Duration(len(preroll)) * time.Second / kws.SampleRate)
+	}
+	go func() {
+		for pcm := range t.ch {
+			amp := amplify(pcm, gain)
+			t.mu.Lock()
+			if room := tapMaxSamples - len(t.buf); room > 0 {
+				if len(amp) > room {
+					amp = amp[:room]
+				}
+				t.buf = append(t.buf, amp...)
+			}
+			t.mu.Unlock()
+		}
+	}()
+	return t
+}
+
+// pushHistory keeps the last two seconds of the raw microphone stream so a wake
+// hit can start the command slightly before the word was confirmed.
+func (d *Daemon) pushHistory(raw []int16) {
+	const keep = kws.SampleRate * 2
+	d.histMu.Lock()
+	d.hist = append(d.hist, raw...)
+	if len(d.hist) > keep {
+		d.hist = append([]int16(nil), d.hist[len(d.hist)-keep:]...)
+	}
+	d.histMu.Unlock()
+}
+
+// recentRaw returns up to n of the most recent raw samples.
+func (d *Daemon) recentRaw(n int) []int16 {
+	d.histMu.Lock()
+	defer d.histMu.Unlock()
+	if n <= 0 || len(d.hist) == 0 {
+		return nil
+	}
+	if n > len(d.hist) {
+		n = len(d.hist)
+	}
+	return append([]int16(nil), d.hist[len(d.hist)-n:]...)
+}
+
+// take returns what was buffered after the settle window and forgets it, so the
+// live capture does not append the same samples twice.
+func (t *captureTap) take(settle time.Duration) []int16 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	skip := int(settle.Seconds() * kws.SampleRate)
+	out := []int16(nil)
+	if skip < len(t.buf) {
+		out = append([]int16(nil), t.buf[skip:]...)
+	}
+	t.buf = nil
+	return out
+}
+
+// close unsubscribes; remove() closes the channel, which ends the collector.
+func (t *captureTap) close() { t.d.rawAudio.remove(t.ch) }
+
+// captureCommand waits for one spoken command after a wake hit. The station's
+// microphone arrives very quiet (-55..-70 dBFS on the vqe channel), so the
+// configured gain is applied to the samples themselves; without it the core and
+// the recognizer only ever see near-silence. The VAD thresholds below work on
+// the unamplified values, so a quiet mic still counts as speech.
+// settle covers the wake chime: audio during it is ignored so the chime is not
+// mistaken for speech and is not sent to the recognizer. Returns nil when
+// nobody speaks.
+func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settle, waitFor time.Duration, onLevel func(float64)) ([]int16, error) {
 	d.mu.Lock()
 	ok := d.audioOK
-	gain := d.settings.Gain
 	d.mu.Unlock()
 	if !ok {
 		return nil, errNoAudio
 	}
+	own := false
+	if tap == nil {
+		tap = d.beginTap()
+		own = true
+	}
+	if own {
+		defer tap.close()
+	}
+	gain := tap.gain
 	if gain <= 0 {
 		gain = 1
 	}
 
-	ch := d.rawAudio.add(128)
-	defer d.rawAudio.remove(ch)
 	if onLevel != nil {
 		onLevel(0)
 		defer onLevel(0)
 	}
 
-	buf := make([]int16, 0, kws.SampleRate*20)
-	start := time.Now()
+	// Speech that arrived while the core was answering listen.ack.
+	buf := tap.take(settle)
+	// The tap starts one and a half seconds before the wake word, so the
+	// beginning of the buffer is the room with nobody talking. Measure it once:
+	// that is the most reliable background level we can get, and it never
+	// contains the command itself.
+	ambientSeed := 0.0
+	if pre := len(buf); pre > 0 {
+		if pre > 32000 {
+			pre = 32000
+		}
+		ambientSeed = quietRms(buf[:pre])
+	}
+	start := tap.start
 	settleUntil := start.Add(settle)
+
 	// wait_for_speech_seconds is the window in which the user may start
 	// speaking. It starts after the wake chime has died down, not while the
 	// station is still playing its own sound, otherwise a third of the core's
@@ -68,10 +184,21 @@ func (d *Daemon) captureCommand(ctx context.Context, max, settle, waitFor time.D
 	timer := time.NewTimer(max)
 	defer timer.Stop()
 
-	noise := 0.003
-	const floorRMS = 0.012
+	noise := 0.004
+	const floorRMS = 0.0005
+	// peak is the loudest frame of the current utterance. Once we know how loud
+	// the speaker is, the silence threshold is measured against that peak: a
+	// quiet voice at 0.04 must still count as speech after a 0.21 syllable.
 	speaking := false
+	peak := 0.0
+	speech := 0.0
+	ambient := ambientSeed
+	// Chunks are 400 ms each; two of them give a reliable room level without
+	// eating into a short command.
+	ambientChunks := 2
+	chunks := 0
 	var silenceMS, voicedMS int
+	lastLog := time.Now()
 
 	for {
 		select {
@@ -82,35 +209,86 @@ func (d *Daemon) captureCommand(ctx context.Context, max, settle, waitFor time.D
 				return nil, nil
 			}
 			return normalizeCommand(trimCommand(buf)), nil
-		case pcm := <-ch:
+		case pcm := <-tap.ch:
 			if time.Now().Before(settleUntil) {
 				continue
 			}
-			buf = append(buf, pcm...)
-			rms := rmsOf(pcm) * gain
+			buf = append(buf, amplify(pcm, gain)...)
+			lvl := rmsOf(pcm) * gain
 			if onLevel != nil {
-				onLevel(math.Min(1, rms*8))
+				onLevel(math.Min(1, lvl*8))
 			}
 			ms := len(pcm) * 1000 / kws.SampleRate
 			if ms <= 0 {
 				continue
 			}
-			thr := math.Max(floorRMS, noise*2.8)
-			if !speaking {
-				if rms < noise*3 {
-					noise = 0.98*noise + 0.02*rms
+			chunks++
+			// Everything below is measured in the amplified domain: the stream
+			// that actually goes to the recognizer. vqe_gain arrives at ~0.001
+			// RMS, so an unamplified threshold would never call it speech.
+			gate := math.Max(floorRMS*gain, noise*2.0)
+			// Calibrate the room right after the chime, before anyone speaks.
+			// Without this the noise estimate stays at its 0.004 seed while a
+			// TV or a fan keeps the channel at 0.04, and the hum is taken for
+			// speech until the utterance limit. The window is counted in chunks,
+			// not from `start`: the pre-roll moves `start` a second into the
+			// past, so a clock-based window closes before the first chunk.
+			if !speaking && voicedMS == 0 && chunks <= ambientChunks {
+				if ambient <= 0 {
+					ambient = lvl
+				} else if lvl < ambient*3 {
+					ambient = 0.8*ambient + 0.2*lvl
 				}
-				if rms >= thr {
+			}
+			if ambient > 0 {
+				gate = math.Max(floorRMS*gain, ambient*1.6)
+			}
+			thr := gate
+			if speaking {
+				// Relative to the average level of this phrase, not its single
+				// loudest frame: a click at the start must not lift the silence
+				// threshold above an ordinary voice. The peak still caps it, so a
+				// sudden shout does not make normal speech sound like a pause.
+				base := speech
+				if base <= 0 {
+					base = lvl
+				}
+				thr = math.Max(floorRMS*gain*0.5, math.Min(peak*0.15, base*0.5))
+				if ambient > 0 {
+					thr = math.Max(thr, ambient*1.15)
+				}
+			}
+			if time.Since(lastLog) >= 2*time.Second {
+				lastLog = time.Now()
+				log.Printf("athena: level rms=%.5f thr=%.5f peak=%.5f speaking=%v voiced=%dms silence=%dms",
+					lvl, thr, peak, speaking, voicedMS, silenceMS)
+			}
+			if !speaking {
+				if lvl < noise*2 {
+					noise = 0.98*noise + 0.02*lvl
+				}
+				if lvl >= gate {
 					speaking = true
+					peak = lvl
 					voicedMS, silenceMS = ms, 0
 				} else if time.Since(start) >= waitSpeech {
 					return nil, nil
 				}
 				continue
 			}
-			if rms >= thr {
+			if lvl > peak {
+				peak = lvl
+			}
+			if lvl >= thr {
 				voicedMS += ms
 				silenceMS = 0
+				// A door slam or a plate clatter must not raise the average:
+				// only frames within a plausible range for this speaker move it.
+				if speech <= 0 {
+					speech = lvl
+				} else if lvl < speech*2.5 {
+					speech = 0.8*speech + 0.2*lvl
+				}
 			} else {
 				silenceMS += ms
 			}
@@ -122,6 +300,25 @@ func (d *Daemon) captureCommand(ctx context.Context, max, settle, waitFor time.D
 			}
 		}
 	}
+}
+
+// amplify scales captured samples by the configured gain, clamping so a loud
+// room cannot wrap around into noise.
+func amplify(pcm []int16, gain float64) []int16 {
+	if gain <= 1 {
+		return pcm
+	}
+	out := make([]int16, len(pcm))
+	for i, s := range pcm {
+		v := float64(s) * gain
+		if v > 32767 {
+			v = 32767
+		} else if v < -32768 {
+			v = -32768
+		}
+		out[i] = int16(v)
+	}
+	return out
 }
 
 // normalizeCommand lifts quiet speech to a comfortable level without touching
@@ -177,4 +374,20 @@ func rmsOf(pcm []int16) float64 {
 		sum += f * f
 	}
 	return math.Sqrt(sum / float64(len(pcm)))
+}
+
+// quietRms is the background level of a buffer that also contains the wake word.
+// A plain RMS would be dominated by the (clipped) wake word itself, so the
+// level is the 25th percentile of 20 ms frames: the quiet part of the room.
+func quietRms(pcm []int16) float64 {
+	const frame = 320 // 20 ms at 16 kHz
+	levels := make([]float64, 0, len(pcm)/frame+1)
+	for i := 0; i+frame <= len(pcm); i += frame {
+		levels = append(levels, rmsOf(pcm[i:i+frame]))
+	}
+	if len(levels) == 0 {
+		return rmsOf(pcm)
+	}
+	sort.Float64s(levels)
+	return levels[len(levels)/4]
 }

@@ -266,13 +266,10 @@ func (s *Session) SendTurn(ctx context.Context, pcm []int16) (*Reply, error) {
 	id := s.pending
 	defer func() { s.pending = "" }()
 
-	// 20 ms at 16 kHz = 320 samples = 640 bytes, the documented chunk size.
-	//
-	// BeginTurn set a short write deadline before audio.start. The user may
-	// speak for much longer than that before we get here, so the inherited
-	// deadline can already be in the past by the time the first audio chunk is
-	// written. Refresh it for every chunk instead of reusing the stale one.
-	const chunk = 320
+	// Send the phrase in 400 ms batches instead of 20 ms frames: the same audio
+	// travels in 1/20 of the messages, which matters on a weak link, and the
+	// core measures frame length from the payload.
+	const chunk = 6400
 	var sum float64
 	for off := 0; off < len(pcm); off += chunk {
 		end := min(off+chunk, len(pcm))

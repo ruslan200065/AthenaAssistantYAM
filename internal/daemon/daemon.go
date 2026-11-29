@@ -112,6 +112,8 @@ type Daemon struct {
 	events      subscribers[hitEvent]
 	audio       subscribers[[]int16]
 	rawAudio    subscribers[[]int16]
+	histMu      sync.Mutex
+	hist        []int16
 
 	// Playback guard: while our beep/TTS is sounding, the detector must not
 	// hear the station itself. The detector is reset on both edges so a
@@ -185,7 +187,7 @@ func New(opt Options) (*Daemon, error) {
 	d.audioPort, d.alicedPort = quasar.Ports(opt.QuasarCfg)
 	d.startListen = func(word string) error { return quasar.CallAlice(d.alicedPort, quasar.StartConversation, word) }
 	d.settings = Settings{
-		Channel:                 "vqe_0",
+		Channel:                 "vqe_gain",
 		Gain:                    32,
 		AthenaURL:               envOr("ATHENA_URL", "http://192.168.0.56:8000/api"),
 		AthenaToken:             os.Getenv("ATHENA_TOKEN"),
@@ -199,8 +201,8 @@ func New(opt Options) (*Daemon, error) {
 			return nil, fmt.Errorf("settings: %w", err)
 		}
 	}
-	if d.settings.Channel == "" || (d.settings.Channel != "vqe_0" && d.settings.Channel != "vqe_bnr") {
-		d.settings.Channel = "vqe_0"
+	if !validChannel(d.settings.Channel) {
+		d.settings.Channel = "vqe_gain"
 	}
 	if d.settings.Gain == 0 {
 		d.settings.Gain = 32
@@ -435,6 +437,7 @@ func (d *Daemon) onAudio(raw []int16) {
 	// tuned for the KWS frontend and clips normal speech, which makes cloud
 	// STT fail. Keep both buses so the detector stays calibrated.
 	d.rawAudio.publish(append([]int16(nil), raw...))
+	d.pushHistory(raw)
 
 	// Actions run outside the lock: a webhook or a hook must never stall
 	// audio processing.
