@@ -208,7 +208,7 @@ func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settl
 	// quiet voice at 0.04 must still count as speech after a 0.21 syllable.
 	speaking := false
 	peak := 0.0
-	speech := 0.0
+	levels := make([]float64, 0, 256)
 	ambient := ambientSeed
 	// Chunks are 400 ms each; two of them give a reliable room level without
 	// eating into a short command.
@@ -264,17 +264,25 @@ func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settl
 			gate = capGate(gate, ambient)
 			thr := gate
 			if speaking {
-				// Relative to the average level of this phrase, not its single
-				// loudest frame: a click at the start must not lift the silence
-				// threshold above an ordinary voice. The peak still caps it, so a
-				// sudden shout does not make normal speech sound like a pause.
-				base := speech
+				// Relative to the typical level of this phrase, not its single
+				// loudest frame and not a running average: a fan that keeps the
+				// room at 0.017 must not glue the phrase together for nine
+				// seconds after the person has stopped talking.
+				base := percentile(levels, 0.75)
 				if base <= 0 {
 					base = lvl
 				}
-				thr = math.Max(floorRMS*gain*0.5, math.Min(peak*0.15, base*0.5))
+				thr = math.Max(floorRMS*gain*0.5, math.Min(peak*0.15, base*0.6))
 				if ambient > 0 {
-					thr = math.Max(thr, ambient*1.15)
+					thr = math.Max(thr, ambient*1.3)
+				}
+			}
+			if lvl >= gate {
+				if len(levels) < 256 {
+					levels = append(levels, lvl)
+				} else {
+					copy(levels, levels[1:])
+					levels[len(levels)-1] = lvl
 				}
 			}
 			if time.Since(lastLog) >= 2*time.Second {
@@ -308,13 +316,6 @@ func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settl
 			if lvl >= thr {
 				voicedMS += ms
 				silenceMS = 0
-				// A door slam or a plate clatter must not raise the average:
-				// only frames within a plausible range for this speaker move it.
-				if speech <= 0 {
-					speech = lvl
-				} else if lvl < speech*2.5 {
-					speech = 0.8*speech + 0.2*lvl
-				}
 			} else {
 				silenceMS += ms
 			}
@@ -402,6 +403,19 @@ func capGate(gate, ambient float64) float64 {
 		gate = 0.03
 	}
 	return gate
+}
+
+// percentile returns the share-th percentile of a level window (0..1).
+// It is used as the typical level of the current phrase: the average is too
+// easily dragged by a single clap, the peak by a chime tail.
+func percentile(levels []float64, share float64) float64 {
+	if len(levels) == 0 {
+		return 0
+	}
+	sorted := append([]float64(nil), levels...)
+	sort.Float64s(sorted)
+	idx := int(float64(len(sorted)-1) * share)
+	return sorted[idx]
 }
 
 func rmsOf(pcm []int16) float64 {
