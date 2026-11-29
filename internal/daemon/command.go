@@ -40,6 +40,10 @@ type captureTap struct {
 	ch    chan []int16
 	gain  float64
 	start time.Time
+	// ambient is the room level measured on the pre-roll *before* the wake word.
+	// Measuring it from the captured buffer is wrong: the buffer already contains
+	// the command, so the "room" ends up as loud as the voice and the gate closes.
+	ambient float64
 
 	mu  sync.Mutex
 	buf []int16
@@ -62,6 +66,11 @@ func (d *Daemon) beginTap() *captureTap {
 	if preroll := d.recentRaw(kws.SampleRate * 3 / 2); len(preroll) > 0 {
 		t.buf = append(t.buf, amplify(preroll, gain)...)
 		t.start = time.Now().Add(-time.Duration(len(preroll)) * time.Second / kws.SampleRate)
+		// The tail of the pre-roll is the wake word itself; the room is in front
+		// of it. Drop 300 ms so a loud "Афина" cannot be mistaken for the room.
+		if cut := len(preroll) - kws.SampleRate*3/10; cut > 8000 {
+			t.ambient = quietRms(preroll[:cut])
+		}
 	}
 	go func() {
 		for pcm := range t.ch {
@@ -166,12 +175,14 @@ func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settl
 	// beginning of the buffer is the room with nobody talking. Measure it once:
 	// that is the most reliable background level we can get, and it never
 	// contains the command itself.
-	ambientSeed := 0.0
-	if pre := len(buf); pre > 0 {
-		if pre > 32000 {
-			pre = 32000
+	ambientSeed := tap.ambient
+	if ambientSeed <= 0 {
+		if pre := len(buf); pre > 0 {
+			if pre > 32000 {
+				pre = 32000
+			}
+			ambientSeed = quietRms(buf[:pre])
 		}
-		ambientSeed = quietRms(buf[:pre])
 	}
 	start := tap.start
 	settleUntil := start.Add(settle)
@@ -283,8 +294,7 @@ func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settl
 				} else {
 					loudChunks = 0
 				}
-				if lvl >= gate || (loudChunks >= 3 && time.Since(start) > waitSpeech/2) {
-					speaking = true
+				if lvl >= gate || (loudChunks >= 3 && time.Since(start) > waitSpeech/2) {					speaking = true
 					peak = lvl
 					voicedMS, silenceMS = ms, 0
 				} else if time.Since(start) >= waitSpeech {
