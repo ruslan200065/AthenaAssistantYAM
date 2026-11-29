@@ -126,7 +126,12 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	maxCmd := wakeSettle + waitFor + maxSpeech
 	log.Printf("athena: waiting up to %.0f s for speech (ack)", waitFor.Seconds())
 
-	pcm, err := d.captureCommand(ctx, tap, maxCmd, wakeSettle, waitFor, d.setMicLevel)
+	var sendErr error
+	pcm, err := d.captureCommand(ctx, tap, maxCmd, wakeSettle, waitFor, d.setMicLevel, func(chunk []int16) {
+		if sendErr == nil {
+			sendErr = sess.WriteAudio(chunk)
+		}
+	})
 	stopListening()
 	if err != nil {
 		_ = sess.AbortTurn(context.Background())
@@ -146,9 +151,14 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	}
 	log.Printf("athena: captured %.1f s (+%.0f ms pre-roll), sending to gateway",
 		float64(len(pcm))/float64(16000), float64(len(wakePre))*1000/16000)
+	if sendErr != nil {
+		_ = sess.AbortTurn(context.Background())
+		d.athenaError(ctx, lc, cfg)
+		return sendErr
+	}
 
 	startThinking()
-	reply, err := sess.SendTurn(ctx, pcm)
+	reply, err := sess.EndAudio(gateway.PCMLevel(pcm))
 	stopThinking()
 	if err != nil {
 		if isWakeLost(err) {
@@ -235,7 +245,12 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 		log.Printf("athena: listening for follow-up (%.0f s, ack)", waitFor.Seconds())
 
 		settle := settleFor(listenFor)
-		pcm, err = d.captureCommand(ctx, tap, maxCmd, settle, waitFor, d.setMicLevel)
+		sendErr = nil
+		pcm, err = d.captureCommand(ctx, tap, maxCmd, settle, waitFor, d.setMicLevel, func(chunk []int16) {
+			if sendErr == nil {
+				sendErr = sess.WriteAudio(chunk)
+			}
+		})
 		tap.close()
 		stopListening()
 		if err != nil {
@@ -254,8 +269,13 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 			return nil
 		}
 		log.Printf("athena: captured follow-up %.1f s", float64(len(pcm))/float64(16000))
+		if sendErr != nil {
+			_ = sess.AbortTurn(context.Background())
+			d.athenaError(ctx, lc, cfg)
+			return sendErr
+		}
 		startThinking()
-		reply, err = sess.SendTurn(ctx, pcm)
+		reply, err = sess.EndAudio(gateway.PCMLevel(pcm))
 		stopThinking()
 		if err != nil {
 			if isWakeLost(err) {

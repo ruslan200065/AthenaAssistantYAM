@@ -263,29 +263,49 @@ func (s *Session) SendTurn(ctx context.Context, pcm []int16) (*Reply, error) {
 	if len(pcm) == 0 {
 		return nil, errors.New("gateway: нет аудио")
 	}
-	id := s.pending
-	defer func() { s.pending = "" }()
+	if err := s.WriteAudio(pcm); err != nil {
+		return nil, err
+	}
+	return s.EndAudio(PCMLevel(pcm))
+}
 
-	// Send the phrase in 400 ms batches instead of 20 ms frames: the same audio
-	// travels in 1/20 of the messages, which matters on a weak link, and the
-	// core measures frame length from the payload.
+// WriteAudio streams the phrase in 400 ms batches instead of 20 ms frames: the
+// same audio travels in 1/20 of the messages, which matters on a weak link, and
+// the core measures frame length from the payload. Call it while the phrase is
+// still being recorded: the core drops a turn that stays silent for four
+// seconds, so buffering the whole phrase locally and sending it at the end looks
+// like a lost request.
+func (s *Session) WriteAudio(pcm []int16) error {
+	if s.conn == nil {
+		return errors.New("gateway: сессия закрыта")
+	}
 	const chunk = 6400
-	var sum float64
 	for off := 0; off < len(pcm); off += chunk {
 		end := min(off+chunk, len(pcm))
 		part := pcm[off:end]
 		buf := make([]byte, 2*len(part))
 		for i, v := range part {
 			binary.LittleEndian.PutUint16(buf[2*i:], uint16(v))
-			f := float64(v) / 32768
-			sum += f * f
 		}
 		_ = s.conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
 		if err := s.conn.WriteMessage(websocket.BinaryMessage, buf); err != nil {
-			return nil, fmt.Errorf("gateway: audio: %w", err)
+			return fmt.Errorf("gateway: audio: %w", err)
 		}
 	}
-	level := math.Sqrt(sum / float64(len(pcm)))
+	return nil
+}
+
+// EndAudio closes the utterance and waits for the answer.
+func (s *Session) EndAudio(level float64) (*Reply, error) {
+	if s.conn == nil {
+		return nil, errors.New("gateway: сессия закрыта")
+	}
+	if s.pending == "" {
+		return nil, errors.New("gateway: нет открытого хода")
+	}
+	id := s.pending
+	defer func() { s.pending = "" }()
+
 	_ = s.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if err := s.conn.WriteJSON(audioEnd{Type: "audio.end", UtteranceID: id, Level: &level}); err != nil {
 		return nil, fmt.Errorf("gateway: audio.end: %w", err)
@@ -329,6 +349,19 @@ func (s *Session) SendTurn(ctx context.Context, pcm []int16) (*Reply, error) {
 			// Not needed: the station synthesizes and plays its own TTS.
 		}
 	}
+}
+
+// PCMLevel is the RMS the core expects in audio.end.
+func PCMLevel(pcm []int16) float64 {
+	var sum float64
+	for _, v := range pcm {
+		f := float64(v) / 32768
+		sum += f * f
+	}
+	if len(pcm) == 0 {
+		return 0
+	}
+	return math.Sqrt(sum / float64(len(pcm)))
 }
 
 // AbortTurn closes an open utterance without sending speech. The core sees an

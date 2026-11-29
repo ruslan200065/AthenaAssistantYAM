@@ -129,7 +129,7 @@ func (t *captureTap) close() { t.d.rawAudio.remove(t.ch) }
 // settle covers the wake chime: audio during it is ignored so the chime is not
 // mistaken for speech and is not sent to the recognizer. Returns nil when
 // nobody speaks.
-func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settle, waitFor time.Duration, onLevel func(float64)) ([]int16, error) {
+func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settle, waitFor time.Duration, onLevel func(float64), onAudio func([]int16)) ([]int16, error) {
 	d.mu.Lock()
 	ok := d.audioOK
 	d.mu.Unlock()
@@ -156,6 +156,12 @@ func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settl
 
 	// Speech that arrived while the core was answering listen.ack.
 	buf := tap.take(settle)
+	// Stream it right away: the core closes a turn that has been open for four
+	// seconds without a single audio frame, and the station used to keep the
+	// whole phrase locally until the very end.
+	if onAudio != nil && len(buf) > 0 {
+		onAudio(append([]int16(nil), buf...))
+	}
 	// The tap starts one and a half seconds before the wake word, so the
 	// beginning of the buffer is the room with nobody talking. Measure it once:
 	// that is the most reliable background level we can get, and it never
@@ -198,6 +204,7 @@ func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settl
 	ambientChunks := 2
 	chunks := 0
 	var silenceMS, voicedMS int
+	loudChunks := 0
 	lastLog := time.Now()
 
 	for {
@@ -214,6 +221,9 @@ func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settl
 				continue
 			}
 			buf = append(buf, amplify(pcm, gain)...)
+			if onAudio != nil {
+				onAudio(amplify(pcm, gain))
+			}
 			lvl := rmsOf(pcm) * gain
 			if onLevel != nil {
 				onLevel(math.Min(1, lvl*8))
@@ -240,9 +250,7 @@ func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settl
 					ambient = 0.8*ambient + 0.2*lvl
 				}
 			}
-			if ambient > 0 {
-				gate = math.Max(floorRMS*gain, ambient*1.6)
-			}
+			gate = capGate(gate, ambient)
 			thr := gate
 			if speaking {
 				// Relative to the average level of this phrase, not its single
@@ -267,7 +275,15 @@ func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settl
 				if lvl < noise*2 {
 					noise = 0.98*noise + 0.02*lvl
 				}
-				if lvl >= gate {
+				// A backup trigger: a person clearly louder than the room must be
+				// heard even if the gate was seeded by a bad ambient estimate
+				// (residual playback, a fan switching on, a TV tail).
+				if ambient > 0 && lvl > ambient*1.15 {
+					loudChunks++
+				} else {
+					loudChunks = 0
+				}
+				if lvl >= gate || (loudChunks >= 3 && time.Since(start) > waitSpeech/2) {
 					speaking = true
 					peak = lvl
 					voicedMS, silenceMS = ms, 0
@@ -362,6 +378,20 @@ func trimCommand(pcm []int16) []int16 {
 	s = max(0, s-pad)
 	e = min(len(pcm), e+pad)
 	return pcm[s:e]
+}
+
+// capGate keeps the start threshold tied to the room but never above a level
+// where ordinary speech would be ignored. A bad ambient estimate (residual
+// playback, a fan switching on) used to push the gate to 0.6 and the station
+// went deaf for the whole turn.
+func capGate(gate, ambient float64) float64 {
+	if ambient > 0 && ambient*1.25 > gate {
+		gate = ambient * 1.25
+	}
+	if gate > 0.03 {
+		gate = 0.03
+	}
+	return gate
 }
 
 func rmsOf(pcm []int16) float64 {
