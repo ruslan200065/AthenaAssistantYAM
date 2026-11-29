@@ -295,33 +295,47 @@ func (s *Session) WriteAudio(pcm []int16) error {
 	return nil
 }
 
+// FinishTurn sends audio.end without waiting for the answer. Used when the reply
+// has already been read concurrently while the microphone was still streaming.
+func (s *Session) FinishTurn(level float64) error {
+	if s.conn == nil {
+		return errors.New("gateway: сессия закрыта")
+	}
+	if s.pending == "" {
+		return nil
+	}
+	id := s.pending
+	s.pending = ""
+	_ = s.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return s.conn.WriteJSON(audioEnd{Type: "audio.end", UtteranceID: id, Level: &level})
+}
+
 // EndAudio closes the utterance and waits for the answer.
 func (s *Session) EndAudio(level float64) (*Reply, error) {
+	if err := s.FinishTurn(level); err != nil {
+		return nil, err
+	}
+	return s.ReadReply()
+}
+
+// ReadReply waits for the answer of the open (or just closed) utterance.
+func (s *Session) ReadReply() (*Reply, error) {
 	if s.conn == nil {
 		return nil, errors.New("gateway: сессия закрыта")
 	}
-	if s.pending == "" {
-		return nil, errors.New("gateway: нет открытого хода")
-	}
 	id := s.pending
-	defer func() { s.pending = "" }()
-
-	_ = s.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	if err := s.conn.WriteJSON(audioEnd{Type: "audio.end", UtteranceID: id, Level: &level}); err != nil {
-		return nil, fmt.Errorf("gateway: audio.end: %w", err)
-	}
-
 	_ = s.conn.SetReadDeadline(time.Now().Add(75 * time.Second))
 	for {
 		var ev event
 		if err := s.conn.ReadJSON(&ev); err != nil {
 			return nil, fmt.Errorf("gateway: чтение ответа: %w", err)
 		}
-		if ev.UtteranceID != "" && ev.UtteranceID != id {
+		if ev.UtteranceID != "" && id != "" && ev.UtteranceID != id {
 			continue
 		}
 		switch ev.Type {
 		case "assistant.reply":
+			s.pending = ""
 			return &Reply{
 				Text:                   strings.TrimSpace(ev.Text),
 				Listen:                 ev.Listen,
@@ -331,6 +345,7 @@ func (s *Session) EndAudio(level float64) (*Reply, error) {
 				FollowUpTimeoutSeconds: ev.FollowUpTimeoutSeconds,
 			}, nil
 		case "conversation.end":
+			s.pending = ""
 			// The core closes the dialogue before/without a reply. This is an
 			// early cancellation, not a normal answer (normal answers arrive as
 			// assistant.reply first).
@@ -341,8 +356,10 @@ func (s *Session) EndAudio(level float64) (*Reply, error) {
 				ConversationID: parseID(ev.ConversationID),
 			}, nil
 		case "utterance.drop":
+			s.pending = ""
 			return nil, &DropError{Reason: firstNonEmpty(ev.Reason, "unknown")}
 		case "assistant.error", "error":
+			s.pending = ""
 			return nil, fmt.Errorf("gateway: %s: %s", firstNonEmpty(ev.Code, "error"), ev.Message)
 		case "listen.ack", "asr.partial", "asr.final", "assistant.thinking",
 			"audio.url", "audio.done", "assistant.pause", "audio.duck":

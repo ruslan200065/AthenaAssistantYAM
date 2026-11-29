@@ -126,40 +126,27 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	maxCmd := wakeSettle + waitFor + maxSpeech
 	log.Printf("athena: waiting up to %.0f s for speech (ack)", waitFor.Seconds())
 
-	var sendErr error
-	pcm, err := d.captureCommand(ctx, tap, maxCmd, wakeSettle, waitFor, d.setMicLevel, func(chunk []int16) {
-		if sendErr == nil {
-			sendErr = sess.WriteAudio(chunk)
-		}
-	})
+	startThinking()
+	reply, streamed, err := d.streamTurn(ctx, sess, tap, maxCmd, wakeSettle)
+	stopThinking()
+	tap.close()
 	stopListening()
 	if err != nil {
 		_ = sess.AbortTurn(context.Background())
+		if isWakeLost(err) {
+			d.wakeLost(ctx, cfg)
+			return nil
+		}
 		d.athenaError(ctx, lc, cfg)
 		return err
 	}
-	if len(pcm) == 0 {
-		// Nobody spoke. This is not an error: close the empty utterance, do not
-		// play the error sound and do not flash red.
+	if reply == nil {
 		log.Printf("athena: no speech recognized")
 		_ = sess.AbortTurn(context.Background())
 		_ = sess.EndConversation(context.Background(), 0)
 		return nil
 	}
-	if len(wakePre) > 0 {
-		pcm = append(append([]int16(nil), wakePre...), pcm...)
-	}
-	log.Printf("athena: captured %.1f s (+%.0f ms pre-roll), sending to gateway",
-		float64(len(pcm))/float64(16000), float64(len(wakePre))*1000/16000)
-	if sendErr != nil {
-		_ = sess.AbortTurn(context.Background())
-		d.athenaError(ctx, lc, cfg)
-		return sendErr
-	}
-
-	startThinking()
-	reply, err := sess.EndAudio(gateway.PCMLevel(pcm))
-	stopThinking()
+	log.Printf("athena: streamed %.1f s to the core", float64(streamed)/float64(16000))
 	if err != nil {
 		if isWakeLost(err) {
 			d.wakeLost(ctx, cfg)
@@ -245,14 +232,11 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 		log.Printf("athena: listening for follow-up (%.0f s, ack)", waitFor.Seconds())
 
 		settle := settleFor(listenFor)
-		sendErr = nil
-		pcm, err = d.captureCommand(ctx, tap, maxCmd, settle, waitFor, d.setMicLevel, func(chunk []int16) {
-			if sendErr == nil {
-				sendErr = sess.WriteAudio(chunk)
-			}
-		})
+		startThinking()
+		reply, streamed, err = d.streamTurn(ctx, sess, tap, maxCmd, settle)
 		tap.close()
 		stopListening()
+		stopThinking()
 		if err != nil {
 			_ = sess.AbortTurn(context.Background())
 			if ctx.Err() == nil {
@@ -262,21 +246,13 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 			_ = sess.EndConversation(context.Background(), convID)
 			return nil
 		}
-		if len(pcm) == 0 {
+		if reply == nil {
 			log.Printf("athena: follow-up window closed, nobody spoke")
 			_ = sess.AbortTurn(context.Background())
 			_ = sess.EndConversation(context.Background(), convID)
 			return nil
 		}
-		log.Printf("athena: captured follow-up %.1f s", float64(len(pcm))/float64(16000))
-		if sendErr != nil {
-			_ = sess.AbortTurn(context.Background())
-			d.athenaError(ctx, lc, cfg)
-			return sendErr
-		}
-		startThinking()
-		reply, err = sess.EndAudio(gateway.PCMLevel(pcm))
-		stopThinking()
+		log.Printf("athena: streamed follow-up %.1f s", float64(streamed)/float64(16000))
 		if err != nil {
 			if isWakeLost(err) {
 				d.wakeLost(ctx, cfg)

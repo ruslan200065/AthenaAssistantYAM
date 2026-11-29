@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ruslan200065/AthenaAssistantYAM/internal/gateway"
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/kws"
 )
 
@@ -389,6 +390,57 @@ func trimCommand(pcm []int16) []int16 {
 	s = max(0, s-pad)
 	e = min(len(pcm), e+pad)
 	return pcm[s:e]
+}
+
+// streamTurn forwards microphone audio to the core and stops as soon as the core
+// answers. Quasar works the same way: local VAD is disabled (`vadEnabled: false`)
+// and the server decides where the phrase ends. There is no local threshold to
+// tune, so a noisy room cannot glue the phrase together.
+func (d *Daemon) streamTurn(ctx context.Context, sess *gateway.Session, tap *captureTap, max, settle time.Duration) (*gateway.Reply, int, error) {
+	if pre := tap.take(settle); len(pre) > 0 {
+		if err := sess.WriteAudio(pre); err != nil {
+			return nil, 0, err
+		}
+	}
+	timer := time.NewTimer(max)
+	defer timer.Stop()
+	outcome := make(chan struct {
+		reply *gateway.Reply
+		err   error
+	}, 1)
+	go func() {
+		reply, err := sess.ReadReply()
+		outcome <- struct {
+			reply *gateway.Reply
+			err   error
+		}{reply, err}
+	}()
+	sent := 0
+	level := 0.0
+	for {
+		select {
+		case <-ctx.Done():
+			_ = sess.FinishTurn(level)
+			return nil, sent, ctx.Err()
+		case <-timer.C:
+			_ = sess.FinishTurn(level)
+			res := <-outcome
+			return res.reply, sent, res.err
+		case res := <-outcome:
+			_ = sess.FinishTurn(level)
+			return res.reply, sent, res.err
+		case pcm := <-tap.ch:
+			level = rmsOf(pcm) * tap.gain
+			if d.setMicLevel != nil {
+				d.setMicLevel(math.Min(1, level*8))
+			}
+			if err := sess.WriteAudio(amplify(pcm, tap.gain)); err != nil {
+				_ = sess.FinishTurn(level)
+				return nil, sent, err
+			}
+			sent += len(pcm)
+		}
+	}
 }
 
 // capGate keeps the start threshold tied to the room but never above a level
