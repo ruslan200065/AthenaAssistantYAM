@@ -59,7 +59,7 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	ledCtx, ledCancel := context.WithCancel(ctx)
 	defer ledCancel()
 
-	var listenShow, thinkShow *ledShow
+	var listenShow *ledShow
 	startListening := func() {
 		if !cfg.LEDFeedback {
 			return
@@ -70,18 +70,7 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 		listenShow.stop(lc)
 		listenShow = nil
 	}
-	startThinking := func() {
-		if !cfg.LEDFeedback {
-			return
-		}
-		thinkShow = d.startLEDAnimation(ledCtx, ledThink, nil, false, false)
-	}
-	stopThinking := func() {
-		thinkShow.stop(lc)
-		thinkShow = nil
-	}
 	defer stopListening()
-	defer stopThinking()
 
 	// Give feedback before touching the network. Opening the WebSocket to a
 	// remote core used to take 0.4вЂ“1.4 s, and the wake chime only started after
@@ -126,9 +115,11 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	maxCmd := wakeSettle + waitFor + maxSpeech
 	log.Printf("athena: waiting up to %.0f s for speech (ack)", waitFor.Seconds())
 
-	startThinking()
-	reply, streamed, err := d.streamTurn(ctx, sess, tap, maxCmd, wakeSettle)
-	stopThinking()
+	// The listening animation carries the whole capture: the station no longer
+	// guesses the end of the phrase, so there is no separate "thinking" stage
+	// while the user is still speaking (it used to show thinking from the first
+	// syllable, which read as if the assistant had already stopped listening).
+	reply, streamed, err := d.streamTurn(ctx, sess, tap, maxCmd, wakeSettle, time.Time{})
 	tap.close()
 	stopListening()
 	if err != nil {
@@ -195,10 +186,12 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 
 		convID := reply.ConversationID
 		startListening()
-		listenFor := d.playSound(ctx, lc, "listen")
-		// Start buffering before the round trip, like the first turn: the answer
-		// may continue the sentence without waiting for the ack.
+		// Buffer before the chime: the tap's pre-roll then ends at the chime
+		// start, so the room sample is clean and the chime itself is muted
+		// below instead of being sent to the recognizer.
 		tap := d.beginTap()
+		chimeAt := time.Now()
+		listenFor := d.playSound(ctx, lc, "listen")
 
 		var ack *gateway.Ack
 		if newTurn {
@@ -232,11 +225,10 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 		log.Printf("athena: listening for follow-up (%.0f s, ack)", waitFor.Seconds())
 
 		settle := settleFor(listenFor)
-		startThinking()
-		reply, streamed, err = d.streamTurn(ctx, sess, tap, maxCmd, settle)
+		muteUntil := chimeAt.Add(listenFor + 150*time.Millisecond)
+		reply, streamed, err = d.streamTurn(ctx, sess, tap, maxCmd, settle, muteUntil)
 		tap.close()
 		stopListening()
-		stopThinking()
 		if err != nil {
 			_ = sess.AbortTurn(context.Background())
 			if ctx.Err() == nil {

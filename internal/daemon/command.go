@@ -396,7 +396,7 @@ func trimCommand(pcm []int16) []int16 {
 // answers. Quasar works the same way: local VAD is disabled (`vadEnabled: false`)
 // and the server decides where the phrase ends. There is no local threshold to
 // tune, so a noisy room cannot glue the phrase together.
-func (d *Daemon) streamTurn(ctx context.Context, sess *gateway.Session, tap *captureTap, max, settle time.Duration) (*gateway.Reply, int, error) {
+func (d *Daemon) streamTurn(ctx context.Context, sess *gateway.Session, tap *captureTap, max, settle time.Duration, muteUntil time.Time) (*gateway.Reply, int, error) {
 	if pre := tap.take(settle); len(pre) > 0 {
 		if err := sess.WriteAudio(pre); err != nil {
 			return nil, 0, err
@@ -424,16 +424,25 @@ func (d *Daemon) streamTurn(ctx context.Context, sess *gateway.Session, tap *cap
 			return nil, sent, ctx.Err()
 		case <-timer.C:
 			_ = sess.FinishTurn(level)
-			res := <-outcome
-			return res.reply, sent, res.err
+			// The answer may already be on its way; wait for it, but not forever:
+			// a half-dead link used to leave the station hanging with no cue.
+			select {
+			case res := <-outcome:
+				return res.reply, sent, res.err
+			case <-time.After(10 * time.Second):
+				return nil, sent, errors.New("gateway: нет ответа после audio.end")
+			}
 		case res := <-outcome:
 			_ = sess.FinishTurn(level)
 			return res.reply, sent, res.err
 		case pcm := <-tap.ch:
-			level = rmsOf(pcm) * tap.gain
-			if d.setMicLevel != nil {
-				d.setMicLevel(math.Min(1, level*8))
+			if !muteUntil.IsZero() && time.Now().Before(muteUntil) {
+				// The wake chime is playing through the speaker; it must not go
+				// to the recognizer as if it were the user's voice.
+				continue
 			}
+			level = rmsOf(pcm) * tap.gain
+			d.setMicLevel(math.Min(1, level*8))
 			if err := sess.WriteAudio(amplify(pcm, tap.gain)); err != nil {
 				_ = sess.FinishTurn(level)
 				return nil, sent, err
