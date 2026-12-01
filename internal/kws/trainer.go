@@ -146,9 +146,31 @@ const (
 	refractory = 36
 )
 
+type trainingBudget struct {
+	augmentations, minAugmentations, validationAugmentations int
+	epochs, minNegativesPerEpoch                             int
+}
+
+var fullTrainingBudget = trainingBudget{320, 12, 12, 40, 6000}
+var fastBrowserBudget = trainingBudget{64, 4, 6, 12, 1400}
+
 // TrainWord trims the takes, augments them with the room and the user's own
 // speech, trains a head and calibrates its threshold on held-out data.
-func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, progress Progress) (*Model, error) {
+func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, workers int, progress Progress) (*Model, error) {
+	return trainWord(name, en, neg, seed, workers, progress, fullTrainingBudget)
+}
+
+// TrainBrowserWord uses the same feature and model format in a Web Worker.
+// The fast profile bounds CPU time while keeping a held-out check.
+func TrainBrowserWord(name string, en Enrollment, neg *Negatives, seed uint64, thorough bool, progress Progress) (*Model, error) {
+	budget := fastBrowserBudget
+	if thorough {
+		budget = fullTrainingBudget
+	}
+	return trainWord(name, en, neg, seed, 1, progress, budget)
+}
+
+func trainWord(name string, en Enrollment, neg *Negatives, seed uint64, workers int, progress Progress, budget trainingBudget) (*Model, error) {
 	if progress == nil {
 		progress = func(string, float64) {}
 	}
@@ -187,9 +209,10 @@ func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, progress
 	}
 	if len(testW) == 0 {
 		testW = trainW[len(trainW)-1:]
+		trainW = trainW[:len(trainW)-1]
 	}
 
-	augPerTake := max(12, 320/len(trainW))
+	augPerTake := max(budget.minAugmentations, budget.augmentations/len(trainW))
 	type job struct {
 		word []int16
 		test bool
@@ -201,7 +224,7 @@ func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, progress
 		}
 	}
 	for _, w := range testW {
-		for range 12 {
+		for range budget.validationAugmentations {
 			jobs = append(jobs, job{w, true})
 		}
 	}
@@ -219,7 +242,7 @@ func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, progress
 	streams := make([]Stream, falseAt+len(en.False))
 	var done int
 	var mu sync.Mutex
-	parallel(len(streams), func(f *Features, i int) {
+	parallel(len(streams), workers, func(f *Features, i int) {
 		r := rand.New(rand.NewPCG(seed, uint64(i)+2))
 		switch {
 		case i < len(sigs):
@@ -297,11 +320,12 @@ func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, progress
 
 	cfg := TrainConfig{
 		Seed:      seed,
-		Epochs:    40,
-		NegPerEp:  max(4*len(pos), 6000),
+		Workers:   workers,
+		Epochs:    budget.epochs,
+		NegPerEp:  max(4*len(pos), budget.minNegativesPerEpoch),
 		PosWeight: 2,
 		OnProgress: func(ep int, _ float64) {
-			progress("train", float64(ep)/40)
+			progress("train", float64(ep)/float64(budget.epochs))
 		},
 	}
 	// Room, own-speech and noise windows are the false alarms that matter
@@ -374,8 +398,10 @@ func TrainWord(name string, en Enrollment, neg *Negatives, seed uint64, progress
 
 // parallel runs fn(i) for i < n over a few workers, each with its own
 // Features.
-func parallel(n int, fn func(f *Features, i int)) {
-	workers := max(1, min(runtime.NumCPU()-1, 4))
+func parallel(n, workers int, fn func(f *Features, i int)) {
+	if workers <= 0 {
+		workers = max(1, min(runtime.NumCPU()-1, 4))
+	}
 	next := make(chan int)
 	var wg sync.WaitGroup
 	for range workers {

@@ -27,6 +27,7 @@ func cmdRun(args []string) error {
 	fs.StringVar(&opt.QuasarCfg, "quasar-cfg", "/system/vendor/quasar/quasar.cfg", "service ports")
 	fs.StringVar(&opt.UserConfig, "user-config", quasar.UserConfigPath, "synced config with the station's name")
 	fs.StringVar(&opt.Listen, "listen", ":8781", "web UI address")
+	fs.BoolVar(&opt.AllowNativeAlice, "allow-native-alice", false, "allow legacy per-word Alice actions")
 	fs.Parse(args)
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 

@@ -9,344 +9,268 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ruslan200065/AthenaAssistantYAM/internal/foreground"
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/gateway"
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/kws"
+	"github.com/ruslan200065/AthenaAssistantYAM/internal/spatial"
 )
 
-var errNoAudio = errors.New("athena: нет аудио со станции")
-
-// wakeSettle covers only the very start of the capture tap. The station used
-// to ignore 800 ms after the wake word, which is exactly where a request
-// spoken in one breath begins ("Афина, включи свет"): the command lost its
-// first syllable and the recognizer got a tail. Quasar does not do this: it
-// subscribes 80 ms *before* the spotter fires and streams everything. We keep
-// the same idea — a small tail guard, no dead window.
-const wakeSettle = 80 * time.Millisecond
-
-// settleFor covers the follow-up chime plus a little tail.
-func settleFor(sound time.Duration) time.Duration {
-	s := sound + 100*time.Millisecond
-	if s < 300*time.Millisecond {
-		s = 300 * time.Millisecond
-	}
-	return s
+type audioChunk struct {
+	pcm       []int16
+	mics      [4][]int16
+	seq       uint64
+	end       time.Time
+	direction directionEvidence
+	hasDelays bool
 }
 
-// captureTap buffers the microphone from the wake moment until the network turn
-// is ready. The core's listen.ack takes a round trip over the internet; without
-// this tap the first half second of speech is lost and a short phrase arrives
-// as silence.
+type roomLevel struct {
+	end uint64
+	rms float64
+}
+
 type captureTap struct {
-	d     *Daemon
-	ch    chan []int16
-	gain  float64
-	start time.Time
-	// ambient is the room level measured on the pre-roll *before* the wake word.
-	// Measuring it from the captured buffer is wrong: the buffer already contains
-	// the command, so the "room" ends up as loud as the voice and the gate closes.
-	ambient float64
-
-	mu  sync.Mutex
-	buf []int16
+	d          *Daemon
+	ch         chan audioChunk
+	gain       float64
+	wake       bool
+	wakeVoice  bool // recent pre-roll already contains foreground speech
+	pre        []int16
+	preEnd     uint64
+	lead       []int16
+	room       float64
+	background foreground.Room
+	speaker    *spatial.Delays
+	tv         *spatial.DelayProfile
+	focus      focusedInput
+	closeOnce  sync.Once
 }
 
-const tapMaxSamples = 16000 * 10 // ten seconds is plenty
-
-func (d *Daemon) beginTap() *captureTap {
+// The history and subscription share a lock so the same frame cannot be
+// included in both the pre-roll and the live queue.
+func (d *Daemon) beginTap(preRoll bool) *captureTap {
 	d.mu.Lock()
 	gain := d.settings.Gain
 	d.mu.Unlock()
-	if gain <= 0 {
-		gain = 1
-	}
-	t := &captureTap{d: d, ch: d.rawAudio.add(256), gain: gain, start: time.Now()}
-	// Quasar subscribes a little before the spotter fires; we cannot, but we can
-	// keep a rolling history of the raw stream and start the command with it.
-	// Without this the first word after "Афина" is lost: the user says the whole
-	// request while the wake word is still being confirmed.
-	if preroll := d.recentRaw(kws.SampleRate * 3 / 2); len(preroll) > 0 {
-		t.buf = append(t.buf, amplify(preroll, gain)...)
-		t.start = time.Now().Add(-time.Duration(len(preroll)) * time.Second / kws.SampleRate)
-		// The tail of the pre-roll is the wake word itself; the room is in front
-		// of it. Drop 300 ms so a loud "Афина" cannot be mistaken for the room.
-		if cut := len(preroll) - kws.SampleRate*3/10; cut > 8000 {
-			t.ambient = quietRms(preroll[:cut])
+
+	d.histMu.Lock()
+	defer d.histMu.Unlock()
+	t := &captureTap{d: d, ch: d.rawAudio.add(256), gain: math.Max(1, math.Min(8, gain)), wake: preRoll}
+	// Estimate the room from history preceding the latest wake or cue.
+	levels := make([]float64, 0, len(d.roomHistory))
+	for i := len(d.roomHistory) - 1; i >= 0 && len(levels) < 125; i-- {
+		level := d.roomHistory[i]
+		if d.histEnd-level.end >= kws.SampleRate*3/2 {
+			levels = append(levels, level.rms)
 		}
 	}
-	go func() {
-		for pcm := range t.ch {
-			amp := amplify(pcm, gain)
-			t.mu.Lock()
-			if room := tapMaxSamples - len(t.buf); room > 0 {
-				if len(amp) > room {
-					amp = amp[:room]
-				}
-				t.buf = append(t.buf, amp...)
-			}
-			t.mu.Unlock()
-		}
-	}()
+	if len(levels) >= 40 {
+		t.background = foreground.Estimate(levels)
+		t.room = levels[len(levels)/4]
+	}
+	if preRoll {
+		n := min(len(d.hist), kws.SampleRate*3/2)
+		t.pre = append([]int16(nil), d.hist[len(d.hist)-n:]...)
+		t.preEnd = d.histEnd
+		t.speaker, t.tv = d.direction.wakeSource()
+	}
 	return t
 }
 
-// pushHistory keeps the last two seconds of the raw microphone stream so a wake
-// hit can start the command slightly before the word was confirmed.
-func (d *Daemon) pushHistory(raw []int16) {
-	const keep = kws.SampleRate * 2
-	d.histMu.Lock()
-	d.hist = append(d.hist, raw...)
-	if len(d.hist) > keep {
-		d.hist = append([]int16(nil), d.hist[len(d.hist)-keep:]...)
-	}
-	d.histMu.Unlock()
-}
-
-// recentRaw returns up to n of the most recent raw samples.
-func (d *Daemon) recentRaw(n int) []int16 {
+func (d *Daemon) publishCommandAudio(raw []int16, end time.Time, mics [4][]int16, playback bool) {
 	d.histMu.Lock()
 	defer d.histMu.Unlock()
-	if n <= 0 || len(d.hist) == 0 {
-		return nil
-	}
-	if n > len(d.hist) {
-		n = len(d.hist)
-	}
-	return append([]int16(nil), d.hist[len(d.hist)-n:]...)
-}
-
-// take returns what was buffered after the settle window and forgets it, so the
-// live capture does not append the same samples twice.
-func (t *captureTap) take(settle time.Duration) []int16 {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	skip := int(settle.Seconds() * kws.SampleRate)
-	out := []int16(nil)
-	if skip < len(t.buf) {
-		out = append([]int16(nil), t.buf[skip:]...)
-	}
-	t.buf = nil
-	return out
-}
-
-// close unsubscribes; remove() closes the channel, which ends the collector.
-func (t *captureTap) close() { t.d.rawAudio.remove(t.ch) }
-
-// captureCommand waits for one spoken command after a wake hit. The station's
-// microphone arrives very quiet (-55..-70 dBFS on the vqe channel), so the
-// configured gain is applied to the samples themselves; without it the core and
-// the recognizer only ever see near-silence. The VAD thresholds below work on
-// the unamplified values, so a quiet mic still counts as speech.
-// settle covers the wake chime: audio during it is ignored so the chime is not
-// mistaken for speech and is not sent to the recognizer. Returns nil when
-// nobody speaks.
-func (d *Daemon) captureCommand(ctx context.Context, tap *captureTap, max, settle, waitFor time.Duration, onLevel func(float64), onAudio func([]int16)) ([]int16, error) {
-	d.mu.Lock()
-	ok := d.audioOK
-	d.mu.Unlock()
-	if !ok {
-		return nil, errNoAudio
-	}
-	own := false
-	if tap == nil {
-		tap = d.beginTap()
-		own = true
-	}
-	if own {
-		defer tap.close()
-	}
-	gain := tap.gain
-	if gain <= 0 {
-		gain = 1
-	}
-
-	if onLevel != nil {
-		onLevel(0)
-		defer onLevel(0)
-	}
-
-	// Speech that arrived while the core was answering listen.ack.
-	buf := tap.take(settle)
-	// Stream it right away: the core closes a turn that has been open for four
-	// seconds without a single audio frame, and the station used to keep the
-	// whole phrase locally until the very end.
-	if onAudio != nil && len(buf) > 0 {
-		onAudio(append([]int16(nil), buf...))
-	}
-	// The tap starts one and a half seconds before the wake word, so the
-	// beginning of the buffer is the room with nobody talking. Measure it once:
-	// that is the most reliable background level we can get, and it never
-	// contains the command itself.
-	ambientSeed := tap.ambient
-	if ambientSeed <= 0 {
-		if pre := len(buf); pre > 0 {
-			if pre > 32000 {
-				pre = 32000
+	const keep = kws.SampleRate * 4
+	const roomKeep = kws.SampleRate * 12
+	if playback {
+		d.roomPower, d.roomSamples = 0, 0
+	} else {
+		for i := 0; i < len(raw); {
+			n := min(len(raw)-i, voiceFrame-d.roomSamples)
+			part := rmsOf(raw[i : i+n])
+			d.roomPower += part * part * float64(n)
+			d.roomSamples += n
+			i += n
+			if d.roomSamples == voiceFrame {
+				d.roomHistory = append(d.roomHistory, roomLevel{d.histEnd + uint64(i), math.Sqrt(d.roomPower / voiceFrame)})
+				d.roomPower, d.roomSamples = 0, 0
 			}
-			ambientSeed = quietRms(buf[:pre])
 		}
 	}
-	start := tap.start
-	settleUntil := start.Add(settle)
+	d.histEnd += uint64(len(raw))
+	expired := 0
+	for expired < len(d.roomHistory) && d.histEnd-d.roomHistory[expired].end > roomKeep {
+		expired++
+	}
+	if expired > 0 {
+		d.roomHistory = d.roomHistory[:copy(d.roomHistory, d.roomHistory[expired:])]
+	}
+	d.hist = append(d.hist, raw...)
+	if len(d.hist) > keep {
+		d.hist = d.hist[:copy(d.hist, d.hist[len(d.hist)-keep:])]
+	}
+	if !d.rawAudio.hasSubscribers() {
+		return
+	}
+	direction, hasDelays := d.direction.recentDelays(end)
+	d.commandFrame++
+	frame := audioChunk{pcm: append([]int16(nil), raw...), end: end, seq: d.commandFrame,
+		direction: direction, hasDelays: hasDelays}
+	if len(mics[0]) == len(raw) && len(mics[1]) == len(raw) && len(mics[2]) == len(raw) && len(mics[3]) == len(raw) {
+		storage := make([]int16, 4*len(raw))
+		for i, channel := range mics {
+			frame.mics[i] = storage[i*len(raw) : (i+1)*len(raw)]
+			copy(frame.mics[i], channel)
+		}
+	}
+	d.rawAudio.publish(frame)
+}
 
-	// wait_for_speech_seconds is the window in which the user may start
-	// speaking. It starts after the wake chime has died down, not while the
-	// station is still playing its own sound, otherwise a third of the core's
-	// window is lost before the microphone is effectively open.
-	waitSpeech := settle + waitFor
-	if waitFor <= 0 {
-		waitSpeech = settle + 4*time.Second
+func (t *captureTap) fromTV(frame audioChunk) bool {
+	if t.tv == nil || !frame.hasDelays {
+		return false
 	}
-	if max < waitSpeech {
-		waitSpeech = max
+	if t.speaker != nil && t.speaker.Distance(t.tv.Delays) < max(.38, 2*t.tv.Radius) {
+		return false
 	}
-	timer := time.NewTimer(max)
+	radius := t.tv.Radius
+	if t.speaker == nil {
+		// With no speaker direction, require a tighter TV match and keep
+		// any frame with evidence of a separate source.
+		if frame.direction.hasAlternate {
+			return false
+		}
+		radius *= .85
+	}
+	for _, delays := range frame.direction.delays {
+		if delays.Distance(t.tv.Delays) > radius ||
+			(t.speaker != nil && delays.Distance(*t.speaker) < max(.25, 1.4*t.tv.Radius)) {
+			return false
+		}
+	}
+	return t.speaker == nil || frame.direction.scanner == nil ||
+		!frame.direction.scanner.DistinctPeak(frame.direction.levels, *t.tv, frame.direction.tvResponse, *t.speaker)
+}
+
+func (t *captureTap) fromSpeaker(frame audioChunk, pcm []int16) bool {
+	if t.speaker == nil || rmsOf(pcm) < .003 {
+		return false
+	}
+	if frame.direction.hasAlternate && frame.direction.alternate.Distance(*t.speaker) <= .24 {
+		return true
+	}
+	return frame.hasDelays && frame.direction.delays[0].Distance(*t.speaker) <= .20 &&
+		frame.direction.delays[1].Distance(*t.speaker) <= .20
+}
+
+func (t *captureTap) fromElsewhere(frame audioChunk) bool {
+	if !t.focus.continuous || t.speaker == nil || t.tv == nil || !frame.hasDelays {
+		return false
+	}
+	a, b := frame.direction.delays[0], frame.direction.delays[1]
+	if a.Distance(b) > .18 || min(a.Distance(*t.speaker), b.Distance(*t.speaker)) < .50 {
+		return false
+	}
+	return frame.direction.scanner == nil || !frame.direction.scanner.DistinctPeak(
+		frame.direction.levels, *t.tv, frame.direction.tvResponse, *t.speaker)
+}
+
+func (t *captureTap) close() {
+	t.closeOnce.Do(func() { t.d.rawAudio.remove(t.ch) })
+}
+
+type foregroundWindow struct {
+	gate foreground.Gate
+	lead []int16
+}
+
+func (w *foregroundWindow) add(pcm, toCore []int16, spatialSpeech bool) bool {
+	w.lead = append(w.lead, toCore...)
+	const leadSamples = kws.SampleRate / 2
+	if len(w.lead) > leadSamples {
+		w.lead = w.lead[:copy(w.lead, w.lead[len(w.lead)-leadSamples:])]
+	}
+	return spatialSpeech || foregroundIn(pcm, &w.gate)
+}
+
+const foregroundWait = 2200 * time.Millisecond
+
+// A wake may already be over when the detector reports it. Check its recent
+// audio first, then keep the start of any speech that follows.
+func (t *captureTap) waitForForeground(ctx context.Context, wakeScore float32) bool {
+	const wakeTailSamples = 9 * kws.SampleRate / 10
+	wakeAudio := t.pre[max(0, len(t.pre)-wakeTailSamples):]
+	wake := foreground.New(t.background)
+	if foregroundIn(wakeAudio, &wake) {
+		t.wakeVoice = true
+		return true
+	}
+	if wakeScore >= .85 && (t.speaker != nil || !t.d.direction.wakeLooksLikeTV()) {
+		quietWake := foreground.NewQuietWake(t.background)
+		if foregroundIn(wakeAudio, &quietWake) {
+			t.wakeVoice = true
+			log.Printf("athena: quiet wake accepted (score %.3f)", wakeScore)
+			return true
+		}
+		if wakeScore >= .97 {
+			// A loud room can raise the conversation gate above a nearby wake.
+			// Keep an acoustic floor and the TV direction veto for this case.
+			evidence := foreground.NewQuietWake(foreground.Room{})
+			if foregroundIn(wakeAudio, &evidence) {
+				t.wakeVoice = true
+				log.Printf("athena: confident wake accepted above background gate (score %.3f)", wakeScore)
+				return true
+			}
+		}
+	}
+
+	timer := time.NewTimer(foregroundWait)
 	defer timer.Stop()
-
-	noise := 0.004
-	const floorRMS = 0.0005
-	// peak is the loudest frame of the current utterance. Once we know how loud
-	// the speaker is, the silence threshold is measured against that peak: a
-	// quiet voice at 0.04 must still count as speech after a 0.21 syllable.
-	speaking := false
-	peak := 0.0
-	levels := make([]float64, 0, 256)
-	ambient := ambientSeed
-	// Chunks are 400 ms each; two of them give a reliable room level without
-	// eating into a short command.
-	ambientChunks := 2
-	chunks := 0
-	var silenceMS, voicedMS int
-	loudChunks := 0
-	lastLog := time.Now()
-
+	window := foregroundWindow{gate: foreground.New(t.background)}
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return false
 		case <-timer.C:
-			if !speaking || voicedMS < 120 {
-				return nil, nil
-			}
-			return normalizeCommand(trimCommand(buf)), nil
-		case pcm := <-tap.ch:
-			if time.Now().Before(settleUntil) {
+			log.Printf("athena: wake held locally: no foreground speech (room floor %.4f, upper %.4f)", t.background.Floor, t.background.Upper)
+			return false
+		case frame := <-t.ch:
+			speaker := t.fromSpeaker(frame, frame.pcm)
+			if t.speaker != nil && !speaker && t.fromTV(frame) {
+				window.gate = foreground.New(t.background)
 				continue
 			}
-			buf = append(buf, amplify(pcm, gain)...)
-			if onAudio != nil {
-				onAudio(amplify(pcm, gain))
-			}
-			lvl := rmsOf(pcm) * gain
-			if onLevel != nil {
-				onLevel(math.Min(1, lvl*8))
-			}
-			ms := len(pcm) * 1000 / kws.SampleRate
-			if ms <= 0 {
-				continue
-			}
-			chunks++
-			// Everything below is measured in the amplified domain: the stream
-			// that actually goes to the recognizer. vqe_gain arrives at ~0.001
-			// RMS, so an unamplified threshold would never call it speech.
-			gate := math.Max(floorRMS*gain, noise*2.0)
-			// Calibrate the room right after the chime, before anyone speaks.
-			// Without this the noise estimate stays at its 0.004 seed while a
-			// TV or a fan keeps the channel at 0.04, and the hum is taken for
-			// speech until the utterance limit. The window is counted in chunks,
-			// not from `start`: the pre-roll moves `start` a second into the
-			// past, so a clock-based window closes before the first chunk.
-			if !speaking && voicedMS == 0 && chunks <= ambientChunks {
-				if ambient <= 0 {
-					ambient = lvl
-				} else if lvl < ambient*3 {
-					ambient = 0.8*ambient + 0.2*lvl
-				}
-			}
-			gate = capGate(gate, ambient)
-			thr := gate
-			if speaking {
-				// Relative to the typical level of this phrase, not its single
-				// loudest frame and not a running average: a fan that keeps the
-				// room at 0.017 must not glue the phrase together for nine
-				// seconds after the person has stopped talking.
-				base := percentile(levels, 0.75)
-				if base <= 0 {
-					base = lvl
-				}
-				thr = math.Max(floorRMS*gain*0.5, math.Min(peak*0.15, base*0.6))
-				if ambient > 0 {
-					thr = math.Max(thr, ambient*1.3)
-				}
-			}
-			if lvl >= gate {
-				if len(levels) < 256 {
-					levels = append(levels, lvl)
-				} else {
-					copy(levels, levels[1:])
-					levels[len(levels)-1] = lvl
-				}
-			}
-			if time.Since(lastLog) >= 2*time.Second {
-				lastLog = time.Now()
-				log.Printf("athena: level rms=%.5f thr=%.5f peak=%.5f speaking=%v voiced=%dms silence=%dms",
-					lvl, thr, peak, speaking, voicedMS, silenceMS)
-			}
-			if !speaking {
-				if lvl < noise*2 {
-					noise = 0.98*noise + 0.02*lvl
-				}
-				// A backup trigger: a person clearly louder than the room must be
-				// heard even if the gate was seeded by a bad ambient estimate
-				// (residual playback, a fan switching on, a TV tail).
-				if ambient > 0 && lvl > ambient*1.15 {
-					loudChunks++
-				} else {
-					loudChunks = 0
-				}
-				if lvl >= gate || (loudChunks >= 3 && time.Since(start) > waitSpeech/2) {					speaking = true
-					peak = lvl
-					voicedMS, silenceMS = ms, 0
-				} else if time.Since(start) >= waitSpeech {
-					return nil, nil
-				}
-				continue
-			}
-			if lvl > peak {
-				peak = lvl
-			}
-			if lvl >= thr {
-				voicedMS += ms
-				silenceMS = 0
-			} else {
-				silenceMS += ms
-			}
-			if silenceMS >= 1200 {
-				if voicedMS < 120 {
-					return nil, nil
-				}
-				return normalizeCommand(trimCommand(buf)), nil
+			toCore, _ := t.commandPCM(frame, frame.pcm, speaker)
+			if window.add(frame.pcm, toCore, speaker) {
+				t.lead = window.lead
+				return true
 			}
 		}
 	}
 }
 
-// amplify scales captured samples by the configured gain, clamping so a loud
-// room cannot wrap around into noise.
-func amplify(pcm []int16, gain float64) []int16 {
-	if gain <= 1 {
-		return pcm
-	}
-	out := make([]int16, len(pcm))
-	for i, s := range pcm {
-		v := float64(s) * gain
-		if v > 32767 {
-			v = 32767
-		} else if v < -32768 {
-			v = -32768
+func foregroundIn(pcm []int16, gate *foreground.Gate) bool {
+	for i := 0; i < len(pcm); i += voiceFrame {
+		part := pcm[i:min(i+voiceFrame, len(pcm))]
+		if gate.Add(rmsOf(part), len(part)) {
+			return true
 		}
-		out[i] = int16(v)
 	}
-	return out
+	return false
+}
+
+// after trims only the part captured before the end of playback. This also
+// works for frames queued while listen.ack was in flight.
+func (c audioChunk) after(cutoff time.Time) []int16 {
+	if cutoff.IsZero() {
+		return c.pcm
+	}
+	if !c.end.After(cutoff) {
+		return nil
+	}
+	available := min(c.end.Sub(cutoff), time.Duration(len(c.pcm))*time.Second/kws.SampleRate)
+	count := int(available * kws.SampleRate / time.Second)
+	return c.pcm[len(c.pcm)-count:]
 }
 
 // normalizeCommand lifts quiet speech to a comfortable level without touching
@@ -379,75 +303,239 @@ func normalizeCommand(pcm []int16) []int16 {
 	return out
 }
 
-// trimCommand drops leading/trailing room noise while keeping a little
-// context for the recognizer.
-func trimCommand(pcm []int16) []int16 {
-	s, e, ok := kws.FindSpeech(pcm)
-	if !ok {
-		return pcm
-	}
-	pad := kws.SampleRate / 10 // 100 ms
-	s = max(0, s-pad)
-	e = min(len(pcm), e+pad)
-	return pcm[s:e]
+// phraseEnd tracks unamplified 20 ms frames so workstation gain and large
+// maind packets cannot hide the silence between words.
+type phraseEnd struct {
+	room            float64
+	foregroundFloor float64
+	voiced, quiet   int
+	voiceRun        int
+	peak            float64
 }
 
-// streamTurn forwards microphone audio to the core and stops as soon as the core
-// answers. Quasar works the same way: local VAD is disabled (`vadEnabled: false`)
-// and the server decides where the phrase ends. There is no local threshold to
-// tune, so a noisy room cannot glue the phrase together.
-func (d *Daemon) streamTurn(ctx context.Context, sess *gateway.Session, tap *captureTap, max, settle time.Duration, muteUntil time.Time) (*gateway.Reply, int, error) {
-	if pre := tap.take(settle); len(pre) > 0 {
-		if err := sess.WriteAudio(pre); err != nil {
-			return nil, 0, err
+const voiceFrame = kws.SampleRate / 50
+
+func (v *phraseEnd) observe(pcm []int16) {
+	v.observeAudio(pcm, false)
+}
+
+func (v *phraseEnd) observeAudio(pcm []int16, spatialSpeech bool) {
+	for len(pcm) > 0 {
+		n := min(voiceFrame, len(pcm))
+		level := rmsOf(pcm[:n])
+		pcm = pcm[n:]
+		start := max(0.00035, min(0.012, v.room*2.5))
+		gate := start
+		hadSpeech := v.heard()
+		if hadSpeech {
+			gate = max(v.foregroundFloor, v.room*1.5, min(start, v.peak*0.24))
+			if v.foregroundFloor > 0 {
+				// Use some of the contrast from the current voice. Bound the
+				// change to the room level so a shout cannot hide quiet words.
+				gate = max(gate, min(v.peak*0.55, v.foregroundFloor*1.35))
+			}
+		} else {
+			gate = max(start, v.foregroundFloor)
+		}
+		if spatialSpeech {
+			gate = min(gate, .003)
+		}
+		if level >= gate {
+			v.voiced += n
+			v.peak = max(v.peak, level)
+			v.voiceRun += n
+			// In a noisy room, a brief peak from the TV is still part of
+			// the pause. Require sustained speech to restart the silence clock.
+			if v.foregroundFloor == 0 || !hadSpeech || v.voiceRun >= 3*voiceFrame {
+				v.quiet = 0
+				continue
+			}
+		} else {
+			v.voiceRun = 0
+		}
+		if hadSpeech {
+			v.quiet += n
 		}
 	}
-	timer := time.NewTimer(max)
-	defer timer.Stop()
-	outcome := make(chan struct {
+}
+
+func (v *phraseEnd) heard() bool { return v.voiced >= 4*voiceFrame }
+
+func (d *Daemon) streamTurn(ctx context.Context, sess *gateway.Session, ack *gateway.Ack, tap *captureTap, wait, commandLimit time.Duration, muteUntil time.Time, onProcessing func()) (*gateway.Reply, int, error) {
+	defer d.setMicLevel(0)
+	const replyWait = 50 * time.Second
+	readCtx, cancelRead := context.WithTimeout(ctx, wait+commandLimit+replyWait)
+	type result struct {
 		reply *gateway.Reply
 		err   error
-	}, 1)
+	}
+	outcome := make(chan result, 1)
+	readerDone := make(chan struct{})
+	speechFinished := make(chan struct{})
+	speechDone := speechFinished
 	go func() {
-		reply, err := sess.ReadReply()
-		outcome <- struct {
-			reply *gateway.Reply
-			err   error
-		}{reply, err}
+		defer close(readerDone)
+		reply, err := sess.ReadReply(readCtx, ack.UtteranceID, func() { close(speechFinished) })
+		outcome <- result{reply, err}
 	}()
+	defer func() {
+		cancelRead()
+		<-readerDone
+	}()
+
+	capture := tap.ch
+	if tap.wakeVoice {
+		wait = min(wait, foregroundWait)
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	gate := phraseEnd{room: tap.room, foregroundFloor: tap.background.Continuation()}
+	endSilence := ack.EndSilenceSeconds
+	if endSilence <= 0 {
+		endSilence = 0.9
+	}
+	endSamples := int(max(0.4, min(2.0, endSilence)) * kws.SampleRate)
+	firstVoice := false
 	sent := 0
-	level := 0.0
+	tvSamples := 0
+	var lastTV time.Time
+	spatialSpeechSamples := 0
+	focusedSamples := 0
+	stopCapture := func() {
+		capture = nil
+		speechDone = nil
+		d.setMicLevel(0)
+		timer.Reset(replyWait)
+		if onProcessing != nil {
+			onProcessing()
+		}
+	}
+	finish := func(reason string) error {
+		log.Printf("athena: audio.end (%s), sent %.2f s", reason, float64(sent)/kws.SampleRate)
+		if tvSamples > 0 {
+			log.Printf("athena: direction treated %.2f s from the TV sector as background", float64(tvSamples)/kws.SampleRate)
+		}
+		if spatialSpeechSamples > 0 {
+			log.Printf("athena: direction confirmed %.2f s from the speaker", float64(spatialSpeechSamples)/kws.SampleRate)
+		}
+		if focusedSamples > 0 {
+			log.Printf("athena: beamformed %.2f s for Core", float64(focusedSamples)/kws.SampleRate)
+		}
+		stopCapture()
+		return sess.FinishTurn(readCtx, gate.peak)
+	}
+	admitted := tap.wakeVoice || len(tap.lead) > 0 || !tap.background.Noisy()
+	admission := foregroundWindow{gate: foreground.New(tap.background)}
+	if admitted && len(tap.pre)+len(tap.lead) > 0 {
+		initial := append(tap.pre, tap.lead...)
+		if err := sess.WriteLead(readCtx, initial); err != nil {
+			return nil, sent, err
+		}
+		sent += len(initial)
+		if len(tap.lead) > 0 {
+			gate.observe(tap.lead)
+			firstVoice = true
+			timer.Reset(commandLimit)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			_ = sess.FinishTurn(level)
 			return nil, sent, ctx.Err()
+		case <-speechDone:
+			stopCapture()
 		case <-timer.C:
-			_ = sess.FinishTurn(level)
-			// The answer may already be on its way; wait for it, but not forever:
-			// a half-dead link used to leave the station hanging with no cue.
-			select {
-			case res := <-outcome:
-				return res.reply, sent, res.err
-			case <-time.After(10 * time.Second):
-				return nil, sent, errors.New("gateway: нет ответа после audio.end")
+			if capture == nil {
+				return nil, sent, errors.New("gateway: таймаут ответа Core")
+			}
+			if !firstVoice && !gate.heard() && (!tap.wake || sent == 0) {
+				log.Printf("athena: no foreground speech (room floor %.4f, upper %.4f)", tap.background.Floor, tap.background.Upper)
+				return nil, sent, nil
+			}
+			if err := finish("speech_limit"); err != nil {
+				return nil, sent, err
 			}
 		case res := <-outcome:
-			_ = sess.FinishTurn(level)
+			sess.AcceptTerminal()
 			return res.reply, sent, res.err
-		case pcm := <-tap.ch:
-			if !muteUntil.IsZero() && time.Now().Before(muteUntil) {
-				// The wake chime is playing through the speaker; it must not go
-				// to the recognizer as if it were the user's voice.
+		case frame := <-capture:
+			pcm := frame.after(muteUntil)
+			if len(pcm) == 0 {
 				continue
 			}
-			level = rmsOf(pcm) * tap.gain
-			d.setMicLevel(math.Min(1, level*8))
-			if err := sess.WriteAudio(amplify(pcm, tap.gain)); err != nil {
-				_ = sess.FinishTurn(level)
+			speaker := tap.fromSpeaker(frame, pcm)
+			toCore, focused := tap.commandPCM(frame, pcm, speaker)
+			tv := (firstVoice || tap.speaker != nil) && !speaker && tap.fromTV(frame)
+			if tv {
+				lastTV = frame.end
+			} else if speaker || frame.hasDelays || frame.direction.hasAlternate {
+				lastTV = time.Time{}
+			}
+			// TV direction can disappear briefly between analysis windows.
+			// Keep advancing the silence clock, but keep uncertain PCM intact.
+			tvGap := !lastTV.IsZero() && frame.end.Sub(lastTV) <= 200*time.Millisecond
+			background := tvGap || (!speaker && tap.fromElsewhere(frame))
+			if focused {
+				focusedSamples += len(toCore)
+				d.direction.markFocus(time.Now())
+			}
+			if tv {
+				tvSamples += len(pcm)
+			}
+			if speaker {
+				spatialSpeechSamples += len(pcm)
+			}
+			if !admitted {
+				if background {
+					admission.gate = foreground.New(tap.background)
+				}
+				admitted = !background && admission.add(pcm, toCore, speaker)
+				if !admitted {
+					continue
+				}
+				if err := sess.WriteLead(readCtx, admission.lead); err != nil {
+					return nil, sent, err
+				}
+				sent += len(admission.lead)
+				gate.observeAudio(admission.lead, speaker)
+				admission.lead = nil
+				firstVoice = true
+				timer.Reset(commandLimit)
+				continue
+			}
+			if background {
+				gate.voiceRun = 0
+				if gate.heard() {
+					gate.quiet += len(pcm)
+				}
+				admission.gate = foreground.New(tap.background)
+			} else {
+				gate.observeAudio(pcm, speaker)
+			}
+			if !firstVoice && !background {
+				postWakeVoice := speaker || gate.heard()
+				if tap.wakeVoice {
+					postWakeVoice = speaker || foregroundIn(pcm, &admission.gate)
+				}
+				if postWakeVoice {
+					firstVoice = true
+					timer.Reset(commandLimit)
+				}
+			}
+			d.setMicLevel(math.Min(1, rmsOf(pcm)*tap.gain*8))
+			if tv && firstVoice {
+				// Keep timing, but do not append confirmed TV speech to STT.
+				toCore = make([]int16, len(toCore))
+			}
+			if err := sess.WriteAudio(readCtx, toCore); err != nil {
 				return nil, sent, err
 			}
 			sent += len(pcm)
+			if firstVoice && gate.quiet >= endSamples {
+				if err := finish("silence"); err != nil {
+					return nil, sent, err
+				}
+			}
 		}
 	}
 }
@@ -469,16 +557,6 @@ func capGate(gate, ambient float64) float64 {
 // percentile returns the share-th percentile of a level window (0..1).
 // It is used as the typical level of the current phrase: the average is too
 // easily dragged by a single clap, the peak by a chime tail.
-func percentile(levels []float64, share float64) float64 {
-	if len(levels) == 0 {
-		return 0
-	}
-	sorted := append([]float64(nil), levels...)
-	sort.Float64s(sorted)
-	idx := int(float64(len(sorted)-1) * share)
-	return sorted[idx]
-}
-
 func rmsOf(pcm []int16) float64 {
 	if len(pcm) == 0 {
 		return 0

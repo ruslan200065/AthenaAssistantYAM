@@ -15,7 +15,7 @@ func (g *gate) step(score, thr float32) bool {
 		g.run = 0
 		return false
 	}
-	if score < thr {
+	if !(score >= thr) {
 		g.run = 0
 		return false
 	}

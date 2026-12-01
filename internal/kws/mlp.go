@@ -40,7 +40,7 @@ func (m *MLP) Validate() error {
 		if l.In != in {
 			return fmt.Errorf("kws: mlp layer %d input %d, want %d", i, l.In, in)
 		}
-		if l.Out < 1 {
+		if l.Out < 1 || l.Out > len(l.W)/l.In {
 			return fmt.Errorf("kws: mlp layer %d output %d", i, l.Out)
 		}
 		if len(l.W) != l.In*l.Out {
@@ -52,7 +52,7 @@ func (m *MLP) Validate() error {
 		if len(l.Gamma) != 0 && len(l.Gamma) != l.Out {
 			return fmt.Errorf("kws: mlp layer %d gamma %d, want %d", i, len(l.Gamma), l.Out)
 		}
-		if len(l.Beta) != 0 && len(l.Beta) != l.Out {
+		if (len(l.Gamma) != 0 || len(l.Beta) != 0) && len(l.Beta) != l.Out {
 			return fmt.Errorf("kws: mlp layer %d beta %d, want %d", i, len(l.Beta), l.Out)
 		}
 		in = l.Out

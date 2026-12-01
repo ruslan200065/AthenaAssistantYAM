@@ -2,15 +2,13 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
-	"time"
+	"strings"
 
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/kws"
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/wav"
@@ -18,13 +16,15 @@ import (
 
 // enrollment is the word being recorded in the web UI.
 type enrollment struct {
-	ID      string
-	Name    string
-	Takes   [][]int16
-	Ambient []int16
-	Speech  []int16
-	Noise   []int16 // long background recording (TV, street, room hum)
-	Last    []int16 // most recent take, kept or not, for "listen to it"
+	saving        bool
+	ID            string
+	Name          string
+	Takes         [][]int16
+	TakeDurations []float64
+	Ambient       []int16
+	Speech        []int16
+	Noise         []int16 // long background recording (TV, street, room hum)
+	Last          []int16 // most recent take, kept or not, for "listen to it"
 }
 
 const (
@@ -47,13 +47,22 @@ func (d *Daemon) startEnroll(name string) (*enrollment, error) {
 	if len([]rune(name)) < 2 || len([]rune(name)) > 40 {
 		return nil, errors.New("введите слово (2–40 символов)")
 	}
+	d.recordingsMu.Lock()
+	defer d.recordingsMu.Unlock()
 	e := &enrollment{ID: wordID(name), Name: name}
 	// Re-enrolling an existing word continues from its recordings.
-	dir := d.wordDir(e.ID)
+	dir, err := d.recordingsDir(e.ID)
+	if err != nil {
+		return nil, err
+	}
 	takes, _ := filepath.Glob(filepath.Join(dir, "take-*.wav"))
 	sort.Strings(takes)
 	if pcm, err := readWAVs(takes); err == nil {
 		e.Takes = pcm
+		for _, take := range pcm {
+			start, end, _ := kws.FindSpeech(take)
+			e.TakeDurations = append(e.TakeDurations, float64(end-start)/kws.SampleRate)
+		}
 	}
 	if a, err := wav.ReadFile(filepath.Join(dir, "ambient.wav"), kws.SampleRate); err == nil {
 		e.Ambient = a
@@ -77,6 +86,8 @@ func (d *Daemon) startEnroll(name string) (*enrollment, error) {
 }
 
 func (d *Daemon) endEnroll() {
+	d.recordingsMu.Lock()
+	defer d.recordingsMu.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.enroll != nil {
@@ -88,8 +99,8 @@ func (d *Daemon) endEnroll() {
 func (d *Daemon) currentEnroll() (*enrollment, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.enroll == nil {
-		return nil, errors.New("запись не начата")
+	if d.enroll == nil || d.enroll.saving {
+		return nil, errors.New("запись не начата или сохраняется")
 	}
 	return d.enroll, nil
 }
@@ -112,6 +123,10 @@ func (d *Daemon) recordAmbient(ctx context.Context) (float64, error) {
 		return 0, err
 	}
 	d.mu.Lock()
+	if d.enroll != e || e.saving {
+		d.mu.Unlock()
+		return 0, errors.New("сессия записи уже завершена")
+	}
 	e.Ambient = pcm
 	d.mu.Unlock()
 	return dbfs(pcm), nil
@@ -146,9 +161,14 @@ func (d *Daemon) recordTake(ctx context.Context) (TakeResult, error) {
 		}
 	}
 	d.mu.Lock()
+	if d.enroll != e || e.saving {
+		d.mu.Unlock()
+		return TakeResult{}, errors.New("сессия записи уже завершена")
+	}
 	e.Last = pcm
 	if r.OK {
 		e.Takes = append(e.Takes, pcm)
+		e.TakeDurations = append(e.TakeDurations, r.Duration)
 	}
 	r.Takes = len(e.Takes)
 	d.mu.Unlock()
@@ -165,6 +185,10 @@ func (d *Daemon) recordSpeech(ctx context.Context, secs float64) (float64, error
 		return 0, err
 	}
 	d.mu.Lock()
+	if d.enroll != e || e.saving {
+		d.mu.Unlock()
+		return 0, errors.New("сессия записи уже завершена")
+	}
 	e.Speech = pcm
 	d.mu.Unlock()
 	return dbfs(pcm), nil
@@ -183,6 +207,10 @@ func (d *Daemon) recordNoise(ctx context.Context, secs float64) (float64, error)
 		return 0, err
 	}
 	d.mu.Lock()
+	if d.enroll != e || e.saving {
+		d.mu.Unlock()
+		return 0, errors.New("сессия записи уже завершена")
+	}
 	e.Noise = pcm
 	d.mu.Unlock()
 	return dbfs(pcm), nil
@@ -191,24 +219,51 @@ func (d *Daemon) recordNoise(ctx context.Context, secs float64) (float64, error)
 func (d *Daemon) deleteTake(i int) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.enroll == nil || i < 0 || i >= len(d.enroll.Takes) {
+	if d.enroll == nil || d.enroll.saving || i < 0 || i >= len(d.enroll.Takes) {
 		return errors.New("нет такой записи")
 	}
 	d.enroll.Takes = append(d.enroll.Takes[:i], d.enroll.Takes[i+1:]...)
+	d.enroll.TakeDurations = append(d.enroll.TakeDurations[:i], d.enroll.TakeDurations[i+1:]...)
 	return nil
 }
 
-// saveEnrollment writes the recordings to the word directory, replacing
-// the previous takes.
+// recordingsDir reads new snapshots and falls back to existing loose WAV files.
+func (d *Daemon) recordingsDir(id string) (string, error) {
+	wordDir := d.wordDir(id)
+	data, err := os.ReadFile(filepath.Join(wordDir, "current-recordings"))
+	if errors.Is(err, os.ErrNotExist) {
+		return wordDir, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	name := strings.TrimSpace(string(data))
+	if filepath.Base(name) != name || !strings.HasPrefix(name, "recordings-") {
+		return "", errors.New("повреждён указатель на записи слова")
+	}
+	return filepath.Join(wordDir, name), nil
+}
+
+// saveEnrollment commits a complete set by replacing a pointer within wordDir.
 func (d *Daemon) saveEnrollment(e *enrollment) error {
-	dir := d.wordDir(e.ID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	wordDir := d.wordDir(e.ID)
+	if err := os.MkdirAll(wordDir, 0o755); err != nil {
 		return err
 	}
-	old, _ := filepath.Glob(filepath.Join(dir, "take-*.wav"))
-	for _, p := range old {
-		os.Remove(p)
+	previous, err := d.recordingsDir(e.ID)
+	if err != nil {
+		return err
 	}
+	dir, err := os.MkdirTemp(wordDir, "recordings-")
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	for i, t := range e.Takes {
 		if err := wav.WriteFile(filepath.Join(dir, fmt.Sprintf("take-%02d.wav", i+1)), t, kws.SampleRate); err != nil {
 			return err
@@ -227,108 +282,96 @@ func (d *Daemon) saveEnrollment(e *enrollment) error {
 			return err
 		}
 	}
-	return os.WriteFile(filepath.Join(dir, "name.txt"), []byte(e.Name), 0o644)
-}
-
-// finishEnroll saves the session and trains it in the background.
-func (d *Daemon) finishEnroll() error {
-	e, err := d.currentEnroll()
+	if err := os.WriteFile(filepath.Join(dir, "name.txt"), []byte(e.Name), 0o644); err != nil {
+		return err
+	}
+	pointer, err := os.CreateTemp(wordDir, ".current-recordings-")
 	if err != nil {
 		return err
 	}
-	switch {
-	case len(e.Takes) < minTakes:
-		return fmt.Errorf("нужно минимум %d удачных записей слова, сейчас %d", minTakes, len(e.Takes))
-	case len(e.Ambient) == 0:
-		return errors.New("сначала запишите тишину в комнате")
-	}
-	if err := d.saveEnrollment(e); err != nil {
+	defer os.Remove(pointer.Name())
+	_, writeErr := pointer.WriteString(filepath.Base(dir) + "\n")
+	closeErr := pointer.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
 		return err
 	}
-	d.endEnroll()
-	return d.startTraining(e.ID)
+	if err := os.Rename(pointer.Name(), filepath.Join(wordDir, "current-recordings")); err != nil {
+		return err
+	}
+	committed = true
+	if previous != wordDir {
+		_ = os.RemoveAll(previous)
+	}
+	return nil
 }
 
-// startTraining (re)trains a word from its saved recordings.
-func (d *Daemon) startTraining(id string) error {
-	dir := d.wordDir(id)
+// finishEnroll saves the recordings and releases the microphone.
+func (d *Daemon) finishEnroll() (string, error) {
+	d.recordingsMu.Lock()
+	defer d.recordingsMu.Unlock()
+	d.mu.Lock()
+	active := d.enroll
+	if active == nil || d.train.Active || d.capture != nil {
+		d.mu.Unlock()
+		return "", errors.New("нет готовой сессии записи или уже выполняется другая операция")
+	}
+	active.saving = true
+	snapshot := *active
+	snapshot.Takes = append([][]int16(nil), active.Takes...)
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		active.saving = false
+		d.mu.Unlock()
+	}()
+	switch {
+	case len(snapshot.Takes) < minTakes:
+		return "", fmt.Errorf("нужно минимум %d удачных записей слова, сейчас %d", minTakes, len(snapshot.Takes))
+	case len(snapshot.Ambient) == 0:
+		return "", errors.New("сначала запишите тишину в комнате")
+	}
+	if err := d.saveEnrollment(&snapshot); err != nil {
+		return "", err
+	}
+	d.mu.Lock()
+	if d.enroll == active {
+		d.enroll = nil
+		d.paused--
+	}
+	d.mu.Unlock()
+	return snapshot.ID, nil
+}
+
+// savedTrainingAudio is read-only. The browser does all feature extraction and fitting.
+func (d *Daemon) savedTrainingAudio(id string) (string, kws.Enrollment, error) {
+	d.recordingsMu.Lock()
+	defer d.recordingsMu.Unlock()
+	if wordID(id) != id {
+		return "", kws.Enrollment{}, errors.New("bad id")
+	}
+	dir, err := d.recordingsDir(id)
+	if err != nil {
+		return "", kws.Enrollment{}, err
+	}
 	name, err := os.ReadFile(filepath.Join(dir, "name.txt"))
 	if err != nil {
-		return fmt.Errorf("слово %s не найдено", id)
+		return "", kws.Enrollment{}, fmt.Errorf("слово %s не найдено", id)
 	}
 	var en kws.Enrollment
 	takes, _ := filepath.Glob(filepath.Join(dir, "take-*.wav"))
 	sort.Strings(takes)
 	if en.Takes, err = readWAVs(takes); err != nil {
-		return err
+		return "", kws.Enrollment{}, err
 	}
 	if en.Ambient, err = wav.ReadFile(filepath.Join(dir, "ambient.wav"), kws.SampleRate); err != nil {
-		return err
+		return "", kws.Enrollment{}, err
 	}
 	en.Speech, _ = wav.ReadFile(filepath.Join(dir, "speech.wav"), kws.SampleRate)
 	en.Noise, _ = wav.ReadFile(filepath.Join(dir, "noise.wav"), kws.SampleRate)
-	falses, _ := filepath.Glob(filepath.Join(dir, "false-*.wav"))
+	falses, _ := filepath.Glob(filepath.Join(d.wordDir(id), "false-*.wav"))
 	if en.False, err = readWAVs(falses); err != nil {
-		return err
+		return "", kws.Enrollment{}, err
 	}
 
-	d.mu.Lock()
-	if d.train.Active {
-		d.mu.Unlock()
-		return errors.New("уже идёт обучение")
-	}
-	d.train = trainState{Active: true, Word: id, Name: string(name), Stage: "load"}
-	d.mu.Unlock()
-
-	go func() {
-		start := time.Now()
-		m, err := d.trainWord(string(name), en)
-		d.mu.Lock()
-		d.train.Active = false
-		if err != nil {
-			d.train.Error = err.Error()
-			d.mu.Unlock()
-			log.Printf("train %s: %v", id, err)
-			return
-		}
-		d.train.Done = id
-		d.mu.Unlock()
-		log.Printf("trained %s in %s: threshold %.2f recall %.2f", id, time.Since(start).Round(time.Second), m.Threshold, m.Recall)
-	}()
-	return nil
-}
-
-func (d *Daemon) trainWord(name string, en kws.Enrollment) (*kws.Model, error) {
-	b, err := os.ReadFile(d.opt.Negatives)
-	if err != nil {
-		return nil, fmt.Errorf("negatives: %w", err)
-	}
-	neg, err := kws.ReadNegatives(b)
-	if err != nil {
-		return nil, err
-	}
-	m, err := kws.TrainWord(name, en, neg, uint64(time.Now().UnixNano()), func(stage string, frac float64) {
-		d.mu.Lock()
-		d.train.Stage, d.train.Frac = stage, frac
-		d.mu.Unlock()
-	})
-	if err != nil {
-		return nil, err
-	}
-	id := wordID(name)
-	mb, _ := json.Marshal(m)
-	path := filepath.Join(d.wordDir(id), "model.json")
-	if err := os.WriteFile(path+".tmp", mb, 0o644); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(path+".tmp", path); err != nil {
-		return nil, err
-	}
-	d.mu.Lock()
-	if d.settings.Words[id] == nil {
-		d.settings.Words[id] = &WordSettings{Enabled: true}
-	}
-	d.saveSettings()
-	d.mu.Unlock()
-	return m, d.loadWords()
+	return strings.TrimSpace(string(name)), en, nil
 }

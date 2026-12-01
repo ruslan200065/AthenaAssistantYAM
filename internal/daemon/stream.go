@@ -35,6 +35,12 @@ func (s *subscribers[T]) remove(ch chan T) {
 	s.mu.Unlock()
 }
 
+func (s *subscribers[T]) hasSubscribers() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.subs) != 0
+}
+
 func (s *subscribers[T]) publish(v T) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

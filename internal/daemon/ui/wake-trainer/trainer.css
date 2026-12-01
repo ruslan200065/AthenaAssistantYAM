@@ -1,0 +1,43 @@
+:root {
+  color-scheme: light dark;
+  --paper: #f4f2fb;
+  --card: #fff;
+  --ink: #211d30;
+  --muted: #665f79;
+  --line: #dfd8ed;
+  --accent: #6138dc;
+  --error: #ab2840;
+  font: 16px/1.5 system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --paper: #14131d; --card: #1e1c29; --ink: #f4efff; --muted: #beb5ce; --line: #343041; --accent: #baa8ff; --error: #ff9aab; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; color: var(--ink); background: var(--paper); }
+main { max-width: 48rem; margin: 2.5rem auto; padding: 0 1rem 3rem; }
+a { color: var(--accent); }
+h1 { margin: .6rem 0 .25rem; line-height: 1.18; font-size: clamp(1.5rem, 5vw, 2.2rem); }
+h2, legend { font-weight: 650; font-size: 1rem; }
+.lead, .hint, .subtle, dt { color: var(--muted); }
+.hint { border-left: .2rem solid var(--accent); padding-left: .75rem; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 1rem; padding: 1rem; margin-block: 1rem; }
+#word { width: 100%; display: block; padding: .6rem; font: inherit; color: inherit; background: var(--paper); border: 1px solid var(--line); border-radius: .5rem; margin: .3rem 0 1rem; }
+fieldset { border: 0; border-top: 1px solid var(--line); padding: .75rem 0; margin: 0; min-width: 0; }
+legend { padding: 0 .45rem 0 0; }
+fieldset button { font-size: .88rem; }
+input[type=file] { max-width: 100%; font: inherit; font-size: .86rem; }
+button, .button { display: inline-block; font: inherit; font-weight: 600; color: var(--ink); border: 1px solid var(--line); border-radius: .6rem; background: var(--card); text-decoration: none; padding: .48rem .65rem; cursor: pointer; }
+button:disabled, input:disabled { opacity: .52; cursor: default; }
+button.primary { color: var(--paper); background: var(--accent); border-color: var(--accent); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem .8rem; }
+.subtle { margin: 0 0 .45rem; font-size: .88rem; }
+ul { padding-left: 1.15rem; }
+.clips { margin: .35rem 0 0; }
+.clips li { margin-block: .25rem; overflow-wrap: anywhere; }
+.clips button { margin-left: .35rem; padding: .23rem .4rem; }
+progress { width: 100%; margin-top: .8rem; accent-color: var(--accent); }
+#status:empty { margin: 0; }
+#status.error { color: var(--error); }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr)); gap: .5rem 1rem; }
+dd { margin: 0; font-size: 1.2rem; font-weight: 650; }

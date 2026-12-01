@@ -47,6 +47,40 @@
   input[type=range] { width: 160px; accent-color: var(--accent); }
   .switch { display:inline-flex; gap:6px; align-items:center; cursor:pointer; }
   .station { font-size: 13px; font-weight: 600; color: var(--accent); letter-spacing: .02em; min-height: 18px; }
+  .direction-layout { display:grid; grid-template-columns:minmax(180px, 310px) minmax(0, 1fr); align-items:center; gap:22px; margin:12px 0; }
+  .direction-plot { position:relative; width:100%; aspect-ratio:1; overflow:hidden; isolation:isolate; border-radius:18px; color:#c2c4df; background:radial-gradient(circle, #25233f, #131327 67%, #111121); }
+  .direction-plot::before { content:""; position:absolute; inset:0; opacity:.3; background-image:linear-gradient(#7a78ae25 1px, transparent 1px),linear-gradient(90deg,#7a78ae25 1px,transparent 1px); background-size:6% 6%; mask-image:radial-gradient(circle,#000,transparent 74%); }
+  .compass-rings, .compass-ticks, .compass-TV, .compass-field { position:absolute; inset:13%; border-radius:50%; }
+  .compass-rings { border:1px solid #a6a4e05c; background:repeating-radial-gradient(circle, transparent 0, transparent calc(16.67% - 1px), #a6a4e033 calc(16.67% - 1px), #a6a4e033 16.67%); }
+  .compass-rings::after { content:""; position:absolute; inset:0; background:linear-gradient(90deg,transparent calc(50% - .5px),#a6a4e038 50%,transparent calc(50% + .5px)),linear-gradient(transparent calc(50% - .5px),#a6a4e038 50%,transparent calc(50% + .5px)); }
+  .compass-ticks { background:repeating-conic-gradient(from -.35deg,#c1baf0a8 0deg .7deg,transparent .7deg 10deg); mask-image:radial-gradient(circle closest-side,transparent 92%,#000 93% 99%,transparent); }
+  .compass-TV { opacity:.65; background:conic-gradient(from -25deg,#fbbf4b44 0deg 50deg,transparent 50deg); mask-image:radial-gradient(circle closest-side,transparent 48%,#000 94%); }
+  .compass-field { width:74%; height:74%; }
+  .compass-center { position:absolute; left:50%; border-radius:50%; transform:translate(-50%,-50%); }
+  .compass-center { top:50%; width:10px; height:10px; background:#c7baff; box-shadow:0 0 0 4px #c7baff24; }
+  .compass-label { position:absolute; font-size:clamp(10px, 2.5vw, 12px); font-weight:650; line-height:1; }
+  .compass-label.n, .compass-label.s { left:50%; transform:translateX(-50%); }
+  .compass-label.n { top:5%; } .compass-label.s { bottom:5%; }
+  .compass-label[data-front] { color:#eae1ff; }
+  .compass-label.w, .compass-label.e { top:50%; transform:translateY(-50%); }
+  .compass-label.w { left:2%; } .compass-label.e { right:2%; }
+  .direction-metrics { display:grid; grid-template-columns:1fr 1fr; gap:7px; margin:12px 0 8px; font-size:12px; color:var(--muted); }
+  .direction-metrics span { min-width:0; padding:8px; border-radius:9px; border:1px solid var(--line); background:var(--bg); }
+  .direction-metrics strong { display:block; font-size:15px; color:var(--fg); font-variant-numeric:tabular-nums; }
+  .direction-sectors { display:grid; grid-template-columns:1fr 1fr; gap:5px 12px; margin:9px 0 11px; }
+  .direction-sector { display:grid; grid-template-columns:1fr auto; align-items:center; gap:3px 6px; font-size:12px; color:var(--muted); }
+  .direction-sector output { font-variant-numeric:tabular-nums; min-width:3.2ch; text-align:right; }
+  .direction-sector .meter { grid-column:1/-1; height:5px; }
+  .direction-sector .meter i { width:100%; transform:scaleX(0); transform-origin:left; transition:none; background:linear-gradient(90deg,#9570ff,#26b7be); }
+  .direction-delays { font:12px/1.6 ui-monospace,monospace; color:var(--muted); overflow-wrap:anywhere; }
+  .direction-detail { min-height:2.9em; }
+  .direction-orientation { margin-top:8px; font-size:13px; }
+  .direction-orientation select { min-width:0; padding:4px 8px; margin:6px 0; }
+  .direction-facts { display:grid; grid-template-columns:1fr auto; align-items:center; gap:7px 12px; font-size:13px; margin-top:12px; }
+  .direction-facts[hidden] { display:none; }
+  .direction-facts .meter { width:100%; }
+  .direction-buttons [aria-pressed="true"] { border-color:var(--accent); }
+  @media (max-width: 560px) { .direction-layout { grid-template-columns:1fr; gap:8px; } .direction-plot { max-width:290px; margin:auto; } }
 </style>
 </head>
 <body>
@@ -61,11 +95,58 @@
   </div>
 
   <div id="words"></div>
+  <div class="card">
+    <h2>Модели wake-слов</h2>
+    <div class="row">
+      <a href="/wake-trainer/" class="primary" style="padding:8px 14px;border-radius:10px;text-decoration:none">Обучить на компьютере</a>
+      <label>Импорт модели <input id="modelimport" type="file" accept=".json,.wakeword"></label>
+      <span id="modelimportmsg" class="msg" role="status"></span>
+    </div>
+  </div>
+
+  <div class="card" id="directioncard">
+    <h2>Направление звука</h2>
+    <div class="direction-layout">
+      <div class="direction-plot" aria-label="Относительный уровень звука по кругу" role="img">
+        <div class="compass-rings"></div><div class="compass-ticks"></div>
+        <div class="compass-TV" id="directiontv" hidden></div>
+        <canvas class="compass-field" id="directionfield" aria-hidden="true"></canvas>
+        <i class="compass-center"></i>
+        <span class="compass-label n" data-compass-angle="0">Перед</span><span class="compass-label e" data-compass-angle="90">Право</span>
+        <span class="compass-label s" data-compass-angle="180">Зад</span><span class="compass-label w" data-compass-angle="270">Лево</span>
+      </div>
+      <div>
+        <div class="muted" id="directionstatus" aria-live="polite">Проверяю микрофоны…</div>
+        <div class="muted direction-detail" id="directiondetail"></div>
+        <div class="direction-metrics"><span>Общий уровень<strong id="directionlevel">—</strong></span><span>Пик отклика<strong id="directionresponse">—</strong></span></div>
+        <div class="direction-sectors" id="directionsectors" aria-label="Относительные уровни по восьми секторам"></div>
+        <details><summary class="muted">Сырые данные микрофонов</summary><div class="direction-delays" id="directiondelays">—</div></details>
+        <details class="direction-orientation"><summary class="muted">Подписи компаса</summary>
+          <label for="directionfront">Перед на схеме</label>
+          <select id="directionfront"><option value="0">Сверху</option><option value="90">Справа</option><option value="180">Снизу</option><option value="270">Слева</option></select>
+        </details>
+        <div class="direction-facts" id="directionfacts" hidden></div>
+      </div>
+    </div>
+    <div class="muted" style="margin:8px 0">Чтобы перезаписать сторону, встаньте примерно в метре от колонки, нажмите кнопку и говорите 3 секунды. На это время приглушите телевизор.</div>
+    <div class="row direction-buttons">
+      <button data-direction="front">Спереди</button>
+      <button data-direction="right">Справа</button>
+      <button data-direction="back">Сзади</button>
+      <button data-direction="left">Слева</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button data-direction="tv">Запомнить телевизор</button>
+      <button data-direction="clear_tv" hidden>Забыть телевизор</button>
+      <button data-direction="clear">Сбросить калибровку</button>
+      <span id="directionmsg" class="msg" aria-live="polite"></span>
+    </div>
+  </div>
 
   <div class="card" id="newcard">
     <div class="row">
-      <div class="grow"><h2>Новое слово</h2><div class="muted">Запись идёт микрофонами станции — говорите так же, как будете звать её потом.</div></div>
-      <button class="primary" id="newbtn">Добавить слово</button>
+      <div class="grow"><h2>Запись на станции</h2><div class="muted">Режим совместимости с микрофонами станции и обучением на устройстве.</div></div>
+      <button id="newbtn">Добавить слово на станции</button>
     </div>
   </div>
 
@@ -97,8 +178,8 @@
       </div>
       <div class="step" id="s-train">
         <b>5. Обучение</b>
-        <div class="muted">Модель обучается прямо на станции, около 2–3 минут. Страницу можно закрыть.</div>
-        <div class="row" style="margin-top:8px"><button class="primary" id="trainbtn">Обучить</button><span id="trainmsg" class="msg"></span></div>
+        <div class="muted">Сохрани записи и открой тренажёр. Модель обучается в браузере на этом компьютере.</div>
+        <div class="row" style="margin-top:8px"><button class="primary" id="trainbtn">Продолжить на компьютере</button><span id="trainmsg" class="msg"></span></div>
       </div>
     </div>
   </div>
@@ -143,8 +224,8 @@
 const $ = (id) => document.getElementById(id);
 let state = null, busy = false;
 
-async function api(method, path, body) {
-  const r = await fetch(path, { method, headers: body ? {"Content-Type": "application/json"} : {}, body: body ? JSON.stringify(body) : undefined });
+async function api(method, path, body, signal) {
+  const r = await fetch(path, { method, signal, headers: body ? {"Content-Type": "application/json"} : {}, body: body ? JSON.stringify(body) : undefined });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
@@ -181,6 +262,8 @@ function renderWords(s) {
       <div class="row" style="margin-top:10px">
         <button data-more="${esc(w.name)}">Дозаписать</button>
         <button data-retrain="${w.id}">Переобучить</button>
+        ${[["wakeword","WakeWord"],["onnx","ONNX"],["tflite","TFLite"],["json","JSON"]].map(([format, label]) =>
+          `<a href="/api/words/${encodeURIComponent(w.id)}/export?format=${format}" download>${label}</a>`).join("")}
         <span class="grow"></span>
         <button class="danger" data-del="${w.id}" data-name="${esc(w.name)}">Удалить</button>
       </div></div>`;
@@ -229,7 +312,10 @@ function renderTrain(s) {
   $("tstage").textContent = t.error ? "Ошибка: " + t.error : (names[t.stage] || t.stage) + "…";
 }
 
+let refreshing = false;
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
   try {
     const s = await api("GET", "/api/state");
     const prev = state; state = s;
@@ -246,7 +332,7 @@ async function refresh() {
     }
   } catch (e) {
     $("adot").className = "dot"; $("atext").textContent = "нет связи";
-  }
+  } finally { refreshing = false; }
 }
 setInterval(refresh, 300);
 refresh();
@@ -259,6 +345,233 @@ async function run(btn, fn) {
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
+let recordingDirection = false;
+let loadingDirection = false;
+const directionField = $("directionfield");
+const directionContext = directionField.getContext("2d");
+const reducedDirectionMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const directionFrontSelect = $("directionfront");
+const compassLabels = ["Перед", "Право", "Зад", "Лево"];
+const meterLabels = ["Перед", "Перед-право", "Право", "Зад-право", "Зад", "Зад-лево", "Лево", "Перед-лево"];
+const directionPositions = ["front", "right", "back", "left"];
+let directionFront = 0;
+try {
+  const savedFront = Number(localStorage.getItem("athena.direction.front"));
+  if ([0, 90, 180, 270].includes(savedFront)) directionFront = savedFront;
+} catch (_) {}
+const relativeDirection = (angle) => (angle - directionFront + 360) % 360;
+const directionSector = (angle) => Math.round(relativeDirection(angle) / 90) % 4;
+const calibrationIndex = (index) => (index + directionFront / 90) % 4;
+
+function labelCompass() {
+  document.querySelectorAll("[data-compass-angle]").forEach((label) => {
+    const sector = directionSector(Number(label.dataset.compassAngle));
+    label.textContent = compassLabels[sector];
+    label.toggleAttribute("data-front", sector === 0);
+  });
+}
+directionFrontSelect.value = String(directionFront);
+directionFrontSelect.onchange = () => {
+  directionFront = Number(directionFrontSelect.value);
+  try { localStorage.setItem("athena.direction.front", String(directionFront)); } catch (_) {}
+  labelCompass();
+  paintDirectionMeters();
+  refreshDirection();
+};
+labelCompass();
+
+const directionBins = 72;
+const directionRays = Array.from({length: directionBins}, (_, bin) => {
+  const angle = bin * Math.PI * 2 / directionBins;
+  return [Math.sin(angle), -Math.cos(angle)];
+});
+const directionShown = new Float32Array(directionBins);
+const directionTarget = new Float32Array(directionBins);
+let directionFrame = null, directionLastTime = null;
+
+function paintDirectionField() {
+  const ctx = directionContext;
+  const middle = directionField.width / 2;
+  const radius = middle * .97;
+  ctx.clearRect(0, 0, middle * 2, middle * 2);
+  ctx.lineCap = "round";
+  ctx.lineWidth = Math.max(1, middle / 65);
+  for (let i = 0; i < directionBins; i++) {
+    const value = directionShown[i];
+    if (value < .006) continue;
+    const [x, y] = directionRays[i];
+    const inner = radius * .24;
+    const outer = radius * (.24 + .75 * value);
+    ctx.strokeStyle = `hsl(${261 - 82 * value} 89% ${67 + 10 * value}% / ${.2 + .8 * value})`;
+    ctx.beginPath();
+    ctx.moveTo(middle + x * inner, middle + y * inner);
+    ctx.lineTo(middle + x * outer, middle + y * outer);
+    ctx.stroke();
+  }
+  for (let i = 0; i < directionBins; i++) {
+    const value = directionShown[i];
+    const at = (offset) => directionShown[(i + directionBins + offset) % directionBins];
+    if (value < .18 || value <= at(-1) || value < at(1) || value - Math.max(at(-5), at(5)) < .045) continue;
+    const [x, y] = directionRays[i];
+    const r = radius * (.24 + .75 * value);
+    ctx.fillStyle = "#d8f8ff";
+    ctx.beginPath();
+    ctx.arc(middle + x * r, middle + y * r, middle / 37, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  paintDirectionMeters();
+}
+
+const directionMeters = meterLabels.map((label) => {
+  const row = document.createElement("div");
+  row.className = "direction-sector";
+  row.innerHTML = `<span>${label}</span><output>0%</output><span class="meter" aria-hidden="true"><i></i></span>`;
+  $("directionsectors").append(row);
+  return { bar: row.querySelector("i"), text: row.querySelector("output") };
+});
+
+function paintDirectionMeters() {
+  directionMeters.forEach(({bar, text}, index) => {
+    let peak = 0;
+    const center = index * 9 + directionFront / 5;
+    for (let offset = -4; offset <= 4; offset++) {
+      peak = Math.max(peak, directionShown[(center + offset + directionBins) % directionBins]);
+    }
+    const label = `${Math.round(100 * peak)}%`;
+    bar.style.transform = `scaleX(${peak.toFixed(3)})`;
+    if (label !== text.textContent) text.textContent = label;
+  });
+}
+
+function animateDirection(now) {
+  directionFrame = null;
+  const dt = directionLastTime === null ? 16 : Math.min(100, now - directionLastTime);
+  let moving = false;
+  for (let i = 0; i < directionBins; i++) {
+    const target = directionTarget[i];
+    const delta = target - directionShown[i];
+    if (reducedDirectionMotion.matches || Math.abs(delta) < .003) {
+      directionShown[i] = target;
+    } else {
+      const duration = delta > 0 ? 48 : 380;
+      directionShown[i] += delta * (1 - Math.exp(-dt / duration));
+      moving = true;
+    }
+  }
+  paintDirectionField();
+  directionLastTime = moving ? now : null;
+  if (moving) directionFrame = requestAnimationFrame(animateDirection);
+}
+
+function setDirectionPreview(raw) {
+  const volume = Math.max(0, Math.min(1, ((raw?.level_dbfs ?? -100) + 100) / 58));
+  const levels = raw?.levels;
+  // Common correlation is visible in every direction and otherwise makes a
+  // nearly uniform circle on a compact array. Meter the directional contrast.
+  const floor = levels ? Math.max(0, [...levels].sort((a, b) => a - b)[10]) : 0;
+  let changed = false;
+  for (let i = 0; i < directionBins; i++) {
+    const excess = Math.max(0, (levels?.[i] ?? 0) - floor);
+    const contrast = excess / (excess + .065);
+    const value = Math.fround(Math.sqrt(volume) * contrast);
+    changed ||= value !== directionTarget[i];
+    directionTarget[i] = value;
+  }
+  if (changed && directionFrame === null) directionFrame = requestAnimationFrame(animateDirection);
+}
+
+new ResizeObserver(() => {
+  const size = Math.round(directionField.clientWidth * Math.min(2, devicePixelRatio || 1));
+  if (size > 0 && directionField.width !== size) {
+    directionField.width = directionField.height = size;
+    paintDirectionField();
+  }
+}).observe(directionField);
+
+function directionText(id, value) {
+  const element = $(id);
+  if (element.textContent !== value) element.textContent = value;
+}
+
+async function refreshDirection() {
+  if (loadingDirection || document.hidden) return;
+  loadingDirection = true;
+  const pending = new AbortController();
+  const timeout = setTimeout(() => pending.abort(), 1500);
+  try {
+    const d = await api("GET", "/api/direction", undefined, pending.signal);
+    const count = d.positions.filter(Boolean).length;
+    let status = !d.available ? "Микрофонные каналы недоступны" :
+      !d.azimuth_ready ? (count < 4 ? `Сохранено сторон: ${count} из 4` : "Замеры дают неоднозначный угол") :
+      "Калибровка угла готова";
+    const raw = d.raw, estimate = raw?.estimate;
+    const hasTV = d.tv_angle !== undefined;
+    let detail = raw?.levels ? "Отклик по всем направлениям · относительная шкала" : "Жду круговой замер";
+    if (d.tv_ready) detail += ` · телевизор сохранён${hasTV ? ` (${Math.round(relativeDirection(d.tv_angle)) % 360}°)` : ""}`;
+    if (d.speaker_focus) detail += " · фокус на говорящем";
+    directionText("directionstatus", status);
+    directionText("directiondetail", detail);
+    directionText("directionlevel", raw?.level_dbfs === undefined ? "—" : `${raw.level_dbfs.toFixed(1)} dBFS`);
+    directionText("directionresponse", raw?.levels ? `${Math.round(100 * Math.max(0, ...raw.levels))}%` : "—");
+    const delays = raw?.delays?.map((value, i) =>
+      `${["0–1", "0–2", "0–3", "1–2", "1–3", "2–3"][i]} ${value.toFixed(2)}`).join("  ·  ");
+    const rawAngle = raw?.precise && estimate ? `${Math.round(relativeDirection(estimate.angle)) % 360}°` : "";
+    directionText("directiondelays", [rawAngle, delays].filter(Boolean).join(" · ") || "—");
+    const tv = $("directiontv");
+    tv.hidden = !hasTV;
+    if (hasTV) tv.style.transform = `rotate(${d.tv_angle}deg)`;
+    setDirectionPreview(raw);
+    const facts = $("directionfacts");
+    facts.hidden = !d.separations.some(value => value !== null);
+    const rows = ["Перед ↔ зад", "Лево ↔ право"].map((name, i) => {
+      const value = d.separations[i];
+      return value === null ? "" : `<span>${name}</span><span>${value.toFixed(2)} отсч.</span>
+        <span class="meter" style="grid-column:1/-1"><i style="width:${pct(Math.min(1, value/1.8))}"></i></span>`;
+    }).join("");
+    if (facts.dataset.rows !== rows) {
+      facts.dataset.rows = rows;
+      facts.innerHTML = rows;
+    }
+    document.querySelectorAll("[data-direction]").forEach((b, i) => {
+      const key = b.dataset.direction;
+      if (key === "clear_tv") b.hidden = !d.tv_ready;
+      b.disabled = recordingDirection || d.calibrating || (key === "clear" ? count === 0 :
+        key === "clear_tv" ? !d.tv_ready : !d.available);
+      if (i < 4) b.setAttribute("aria-pressed", String(d.positions[calibrationIndex(i)]));
+    });
+  } catch (_) {
+    directionText("directionstatus", "Не удалось проверить микрофоны");
+    setDirectionPreview(null);
+  } finally {
+    clearTimeout(timeout);
+    loadingDirection = false;
+  }
+}
+
+document.querySelectorAll("[data-direction]").forEach((b) => {
+  b.onclick = async () => {
+    const index = directionPositions.indexOf(b.dataset.direction);
+    const position = index < 0 ? b.dataset.direction : directionPositions[calibrationIndex(index)];
+    if (recordingDirection || (position === "clear" && !confirm("Сбросить записанные направления?"))) return;
+    recordingDirection = true;
+    document.querySelectorAll("[data-direction]").forEach(button => { button.disabled = true; });
+    msg($("directionmsg"), position === "tv" ? "Оставьте только звук телевизора на 3 секунды" :
+      position.startsWith("clear") ? "Сбрасываю…" : "Говорите обычным голосом 3 секунды");
+    try {
+      await api("POST", "/api/direction/calibrate", { position });
+      msg($("directionmsg"), position.startsWith("clear") ? "Сброшено" :
+        position === "tv" ? "Телевизор сохранён" : "Направление сохранено", "ok");
+    } catch (e) {
+      msg($("directionmsg"), e.message, "bad");
+    } finally {
+      recordingDirection = false;
+      refreshDirection();
+    }
+  };
+});
+refreshDirection();
+setInterval(refreshDirection, 125);
+
 $("newbtn").onclick = () => run(null, async () => {
   const name = prompt("Какое слово будет звать станцию? Например: Джарвис, Компьютер, Станция");
   if (!name) return;
@@ -266,6 +579,34 @@ $("newbtn").onclick = () => run(null, async () => {
   await api("POST", "/api/enroll/start", { name: name.trim() });
 });
 $("wcancel").onclick = () => run(null, async () => { if (confirm("Бросить запись этого слова?")) await api("POST", "/api/enroll/cancel"); });
+$("modelimport").onchange = async (event) => {
+  const input = event.currentTarget;
+  const file = input.files[0];
+  if (!file) return;
+  input.disabled = true;
+  try {
+    const upload = (path) => fetch(path, {
+      method: "POST", body: file, headers: {"Content-Type": "application/octet-stream"},
+    });
+    let reply = await upload("/api/models/import");
+    if (reply.status === 409) {
+      if (!confirm("Слово с таким именем уже есть. Заменить его модель?")) {
+        msg($("modelimportmsg"), "Импорт отменён");
+        return;
+      }
+      reply = await upload("/api/models/import?replace=true");
+    }
+    const result = await reply.json();
+    if (!reply.ok) throw new Error(result.error || "Не удалось импортировать модель");
+    msg($("modelimportmsg"), `Модель «${result.name}» загружена`, "ok");
+  } catch (error) {
+    msg($("modelimportmsg"), error.message, "bad");
+  } finally {
+    input.value = "";
+    input.disabled = false;
+    refresh();
+  }
+};
 $("ambbtn").onclick = () => run($("ambbtn"), async () => {
   msg($("ambmsg"), "тихо… 8 секунд");
   const r = await api("POST", "/api/enroll/ambient");
@@ -291,8 +632,8 @@ $("noisebtn").onclick = () => run($("noisebtn"), async () => {
   msg($("noisemsg"), "записано 120 с", "ok");
 });
 $("trainbtn").onclick = () => run($("trainbtn"), async () => {
-  await api("POST", "/api/enroll/train");
-  msg($("trainmsg"), "обучение началось");
+  const saved = await api("POST", "/api/enroll/save");
+  location.assign("/wake-trainer/?word=" + encodeURIComponent(saved.id));
 });
 $("listenbtn").onclick = () => run($("listenbtn"), () => api("POST", "/api/listen"));
 
@@ -308,7 +649,7 @@ document.addEventListener("click", (ev) => {
   if (ds.play) new Audio(ds.play + "?t=" + Date.now()).play();
   if (ds.deltake) run(null, () => api("DELETE", "/api/enroll/take/" + ds.deltake));
   if (ds.false) run(null, () => api("POST", `/api/hits/${ds.false}/false`));
-  if (ds.retrain) run(null, () => api("POST", `/api/words/${ds.retrain}/retrain`));
+  if (ds.retrain) location.assign("/wake-trainer/?word=" + encodeURIComponent(ds.retrain));
   if (ds.more) run(null, () => api("POST", "/api/enroll/start", { name: ds.more }));
   if (ds.del && confirm(`Удалить слово «${ds.name}» со всеми записями?`)) run(null, () => api("DELETE", "/api/words/" + ds.del));
 });

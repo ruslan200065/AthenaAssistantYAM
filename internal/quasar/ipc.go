@@ -114,10 +114,10 @@ func readFrame(r io.Reader, buf *[]byte) (protowire.Number, []byte, error) {
 	return member, body, nil
 }
 
-// AudioStream subscribes to yio_audio and calls fn with every chunk of the
-// named channel (16 kHz s16le mono samples; the slice is reused). Returns
-// when ctx is done or the connection fails.
-func AudioStream(ctx context.Context, port int, channel string, fn func(pcm []int16)) error {
+// AudioStream passes the named 16 kHz channel and timestamp-aligned raw channels
+// when they are available. The separate microphone callback also supports
+// diagnostics when a packet cannot be aligned to mono. The slices are reused.
+func AudioStream(ctx context.Context, port int, channel string, fn func(pcm []int16, aligned [4][]int16), microphones func([4][]int16)) error {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
@@ -140,6 +140,7 @@ func AudioStream(ctx context.Context, port int, channel string, fn func(pcm []in
 	}
 	var buf []byte
 	var pcm []int16
+	var micPCM [4][]int16
 	for {
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		member, body, err := readFrame(conn, &buf)
@@ -151,6 +152,12 @@ func AudioStream(ctx context.Context, port int, channel string, fn func(pcm []in
 		}
 		if member != memberAudioData {
 			continue
+		}
+		pcm = pcm[:0]
+		var monoClock audioClock
+		var micClocks [4]audioClock
+		for i := range micPCM {
+			micPCM[i] = micPCM[i][:0]
 		}
 		// IOAudioChannelsData { repeated IOAudioChannelData channels = 1 }
 		for b := body; len(b) > 0; {
@@ -171,62 +178,106 @@ func AudioStream(ctx context.Context, port int, channel string, fn func(pcm []in
 				return protowire.ParseError(l)
 			}
 			b = b[l:]
-			name, data, ok := channelData(ch)
-			if !ok || name != channel {
+			name, data, clock, ok := channelData(ch)
+			if !ok {
 				continue
 			}
-			pcm = pcm[:0]
-			for i := 0; i+1 < len(data); i += 2 {
-				pcm = append(pcm, int16(binary.LittleEndian.Uint16(data[i:])))
+			if name == channel {
+				clock.valid = clock.valid && len(pcm) == 0
+				monoClock = clock
+				pcm = decodePCM(pcm, data)
 			}
-			fn(pcm)
+			if microphones != nil && len(name) == len("raw_mic_0") && name[:8] == "raw_mic_" &&
+				name[8] >= '0' && name[8] <= '3' {
+				index := name[8] - '0'
+				clock.valid = clock.valid && len(micPCM[index]) == 0
+				micClocks[index] = clock
+				micPCM[index] = decodePCM(micPCM[index], data)
+			}
+		}
+		if microphones != nil && len(micPCM[0]) > 0 && len(micPCM[0]) == len(micPCM[1]) &&
+			len(micPCM[0]) == len(micPCM[2]) && len(micPCM[0]) == len(micPCM[3]) {
+			microphones(micPCM)
+		}
+		if len(pcm) > 0 {
+			var aligned [4][]int16
+			if alignedMicrophones(len(pcm), monoClock, micPCM, micClocks) {
+				aligned = micPCM
+			}
+			fn(pcm, aligned)
 		}
 	}
 }
 
-// channelData extracts name (2) and data (3) of an IOAudioChannelData,
+func decodePCM(pcm []int16, data []byte) []int16 {
+	for i := 0; i+1 < len(data); i += 2 {
+		pcm = append(pcm, int16(binary.LittleEndian.Uint16(data[i:])))
+	}
+	return pcm
+}
+
+type audioClock struct {
+	stamp uint64
+	valid bool
+}
+
+func alignedMicrophones(samples int, mono audioClock, channels [4][]int16, clocks [4]audioClock) bool {
+	if !mono.valid || samples == 0 {
+		return false
+	}
+	for i, clock := range clocks {
+		if !clock.valid || clock.stamp != mono.stamp || len(channels[i]) != samples {
+			return false
+		}
+	}
+	return true
+}
+
+// channelData extracts name (2), data (3) and the clock (9) of an IOAudioChannelData,
 // requiring 16 kHz PCM when the fields are present.
-func channelData(b []byte) (name string, data []byte, ok bool) {
+func channelData(b []byte) (name string, data []byte, clock audioClock, ok bool) {
 	rate, format := uint64(16000), uint64(1)
 	for len(b) > 0 {
 		num, typ, l := protowire.ConsumeTag(b)
 		if l < 0 {
-			return "", nil, false
+			return "", nil, audioClock{}, false
 		}
 		b = b[l:]
 		switch {
 		case num == 2 && typ == protowire.BytesType:
 			v, l := protowire.ConsumeBytes(b)
 			if l < 0 {
-				return "", nil, false
+				return "", nil, audioClock{}, false
 			}
 			name, b = string(v), b[l:]
 		case num == 3 && typ == protowire.BytesType:
 			v, l := protowire.ConsumeBytes(b)
 			if l < 0 {
-				return "", nil, false
+				return "", nil, audioClock{}, false
 			}
 			data, b = v, b[l:]
-		case (num == 7 || num == 8) && typ == protowire.VarintType:
+		case (num == 7 || num == 8 || num == 9) && typ == protowire.VarintType:
 			v, l := protowire.ConsumeVarint(b)
 			if l < 0 {
-				return "", nil, false
+				return "", nil, audioClock{}, false
 			}
 			if num == 7 {
 				rate = v
-			} else {
+			} else if num == 8 {
 				format = v
+			} else {
+				clock = audioClock{stamp: v, valid: true}
 			}
 			b = b[l:]
 		default:
 			l := protowire.ConsumeFieldValue(num, typ, b)
 			if l < 0 {
-				return "", nil, false
+				return "", nil, audioClock{}, false
 			}
 			b = b[l:]
 		}
 	}
-	return name, data, rate == 16000 && format == 1
+	return name, data, clock, rate == 16000 && format == 1 && len(data)%2 == 0
 }
 
 // AliceMethod values of AliceCapabilityMethod.method.

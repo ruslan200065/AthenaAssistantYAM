@@ -87,7 +87,7 @@ func (m ledMode) String() string {
 	}
 }
 
-func (d *Daemon) startLEDAnimation(ctx context.Context, mode ledMode, level func() float64, requireFree, watch bool) *ledShow {
+func (d *Daemon) startLEDAnimation(ctx context.Context, mode ledMode, level func() float64, requireFree, watch bool, azimuth *float64) *ledShow {
 	ledCtx, cancel := context.WithCancel(ctx)
 	show := &ledShow{
 		cancel: cancel,
@@ -132,12 +132,12 @@ func (d *Daemon) startLEDAnimation(ctx context.Context, mode ledMode, level func
 	go func() {
 		defer close(show.done)
 		defer cancel()
-		d.playLEDAnimation(ledCtx, show, mode, level, requireFree, watch, generation)
+		d.playLEDAnimation(ledCtx, show, mode, level, requireFree, watch, generation, azimuth)
 	}()
 	return show
 }
 
-func (d *Daemon) playLEDAnimation(ctx context.Context, show *ledShow, mode ledMode, level func() float64, requireFree, watch bool, generation uint64) {
+func (d *Daemon) playLEDAnimation(ctx context.Context, show *ledShow, mode ledMode, level func() float64, requireFree, watch bool, generation uint64, azimuth *float64) {
 	w := &ledFrameWriter{}
 	from := ledBlackFrame()
 	ledAnimationOwner.Lock()
@@ -184,7 +184,7 @@ func (d *Daemon) playLEDAnimation(ctx context.Context, show *ledShow, mode ledMo
 		} // attack
 		smoothed += (target - smoothed) * (1 - math.Exp(-dt/tau))
 		elapsed := now.Sub(start)
-		colors := animationFrame(mode, elapsed.Seconds(), smoothed)
+		colors := animationFrame(mode, elapsed.Seconds(), smoothed, azimuth)
 		if elapsed < ledTransition {
 			colors = ledBlendFrames(from, colors, ledSmoothstep(float64(elapsed)/float64(ledTransition)))
 		}
@@ -272,7 +272,7 @@ func ledFadeOut(generation uint64) error {
 }
 
 // animationFrame renders exactly one frame in native framebuffer index order.
-func animationFrame(mode ledMode, t, level float64) []string {
+func animationFrame(mode ledMode, t, level float64, azimuth *float64) []string {
 	out := ledBlackFrame()
 	if mode == ledIdle || len(out) != ledPixelCount {
 		return out
@@ -291,6 +291,12 @@ func animationFrame(mode ledMode, t, level float64) []string {
 		}
 		return out
 	}
+	var towardX, towardY float64
+	directional := mode == ledListen && azimuth != nil
+	if directional {
+		s, c := math.Sincos(*azimuth * math.Pi / 180)
+		towardX, towardY = s, -c
+	}
 	for i, p := range ledPanelPoints {
 		x, y := (float64(p.x)-7)/4.5, (float64(p.y)-6)/4.5
 		if ledPanelFlipX {
@@ -300,6 +306,14 @@ func animationFrame(mode ledMode, t, level float64) []string {
 			y = -y
 		}
 		h, sat, v := ledPanelPixel(mode, x, y, t, level)
+		if directional {
+			const width = .48
+			radius := math.Hypot(x, y)
+			projection := (x*towardX + y*towardY) / max(radius, .01)
+			sector := ledSmoothstep((projection - .40) / width)
+			edge := ledBell(radius-1.45, .37)
+			v = v*(.18+.62*sector) + edge*sector*(.26+.35*level)
+		}
 		out[i] = ledVoiceColor(h, sat, v)
 	}
 	for j := 0; j < ledOknixCount; j++ {

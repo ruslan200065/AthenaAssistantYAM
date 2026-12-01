@@ -24,6 +24,10 @@ FILES = [
     ("share/athena.assistant/bin/negatives.bin", ROOT / "plugin" / "bin" / "negatives.bin", 0o644),
     ("share/athena.assistant/plugin.toml", ROOT / "plugin" / "plugin.toml", 0o644),
 ]
+TRAINER_FILES = [
+    ("share/athena.assistant/bin/trainer.wasm.gz", ROOT / "dist" / "trainer.wasm.gz", 0o644),
+    ("share/athena.assistant/bin/wasm_exec.js", ROOT / "dist" / "wasm_exec.js", 0o644),
+]
 
 
 def read_meta() -> tuple[str, str]:
@@ -37,11 +41,19 @@ def read_meta() -> tuple[str, str]:
 
 def main() -> None:
     version, description = read_meta()
-    for _, src, _ in FILES:
+    trainer_assets = [asset for asset in TRAINER_FILES if asset[1].is_file()]
+    if trainer_assets and len(trainer_assets) != len(TRAINER_FILES):
+        raise SystemExit("browser trainer assets are incomplete; run sh build-browser-trainer.sh")
+    files = FILES + trainer_assets
+    for _, src, _ in files:
         if not src.is_file():
             raise SystemExit(f"missing file: {src}")
 
-    hashes = {dst: hashlib.sha256(src.read_bytes()).hexdigest() for dst, src, _ in FILES}
+    def payload(src: Path) -> bytes:
+        data = src.read_bytes()
+        return data.replace(b"\r\n", b"\n") if src.suffix == ".sh" else data
+
+    hashes = {dst: hashlib.sha256(payload(src)).hexdigest() for dst, src, _ in files}
     manifest = io.StringIO()
     manifest.write(f"name: athena/assistant\nversion: {version}\nlicense: Apache-2.0\n")
     manifest.write(f"description: '{description}'\n")
@@ -72,8 +84,8 @@ def main() -> None:
                     tar.addfile(info, io.BytesIO(data))
 
                 add("MANIFEST.yaml", manifest_bytes, 0o644)
-                for dst, src, mode in FILES:
-                    add("files/" + dst, src.read_bytes(), mode)
+                for dst, src, mode in files:
+                    add("files/" + dst, payload(src), mode)
 
     os.replace(tmp, out)
     print(out)

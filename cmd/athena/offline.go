@@ -56,7 +56,7 @@ func cmdTrain(args []string) error {
 	}
 	start := time.Now()
 	last := ""
-	m, err := kws.TrainWord(*name, en, neg, uint64(time.Now().UnixNano()), func(stage string, frac float64) {
+	m, err := kws.TrainWord(*name, en, neg, uint64(time.Now().UnixNano()), 0, func(stage string, frac float64) {
 		if s := fmt.Sprintf("%s %3.0f%%", stage, frac*100); s != last && int(frac*100)%10 == 0 {
 			fmt.Fprintln(os.Stderr, s)
 			last = s

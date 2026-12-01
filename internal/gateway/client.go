@@ -17,17 +17,20 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 type Client struct {
-	BaseURL  string // http(s) URL including /api
-	Token    string
-	DeviceID string
-	Firmware string
-	Hardware string
+	BaseURL          string // http(s) URL including /api
+	Token            string
+	DeviceID         string
+	Firmware         string
+	Hardware         string
+	PreferWAV        bool
+	MaxPhraseSeconds int
 }
 
 func New(baseURL, token string) *Client {
@@ -35,7 +38,7 @@ func New(baseURL, token string) *Client {
 		BaseURL:  strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		Token:    token,
 		DeviceID: "yandexstation_2",
-		Firmware: "athena-yam 0.2.26",
+		Firmware: "athena-yam 0.2.57",
 		Hardware: "yandexstation_2",
 	}
 }
@@ -75,14 +78,18 @@ type hello struct {
 }
 
 type audioStart struct {
-	Type           string  `json:"type"`
-	UtteranceID    string  `json:"utterance_id"`
-	SampleRate     int     `json:"sample_rate"`
-	Format         string  `json:"format"`
-	Wake           bool    `json:"wake,omitempty"`
-	FollowUp       bool    `json:"follow_up,omitempty"`
-	ConversationID int64   `json:"conversation_id,omitempty"`
-	WakeLevel      float64 `json:"wake_level,omitempty"`
+	Type               string  `json:"type"`
+	UtteranceID        string  `json:"utterance_id"`
+	SampleRate         int     `json:"sample_rate"`
+	Format             string  `json:"format"`
+	WakeIncluded       bool    `json:"wake_included,omitempty"`
+	WakeConfirmation   string  `json:"wake_confirmation,omitempty"`
+	WakePrerollSamples int     `json:"wake_preroll_samples,omitempty"`
+	MaxPhraseSeconds   int     `json:"max_phrase_seconds,omitempty"`
+	Wake               bool    `json:"wake,omitempty"`
+	FollowUp           bool    `json:"follow_up,omitempty"`
+	ConversationID     int64   `json:"conversation_id,omitempty"`
+	WakeLevel          float64 `json:"wake_level,omitempty"`
 }
 
 type audioEnd struct {
@@ -100,6 +107,10 @@ type event struct {
 	End                    bool            `json:"end"`
 	ConversationState      string          `json:"conversation_state"`
 	FollowUpTimeoutSeconds int             `json:"follow_up_timeout_seconds"`
+	EndSilenceSeconds      float64         `json:"end_silence_seconds"`
+	NoSpeechSeconds        float64         `json:"no_speech_seconds"`
+	MaxPhraseSeconds       int             `json:"max_phrase_seconds"`
+	AudioURL               string          `json:"url"`
 	WaitForSpeechSeconds   float64         `json:"wait_for_speech_seconds"`
 	SampleRate             int             `json:"sample_rate"`
 	Reason                 string          `json:"reason"`
@@ -109,6 +120,7 @@ type event struct {
 
 // Reply is the part of assistant.reply that the station needs.
 type Reply struct {
+	AudioURL               string
 	Text                   string
 	Listen                 bool
 	End                    bool
@@ -129,14 +141,24 @@ func (e *DropError) Error() string { return "gateway: запрос отклон�
 // Ack is the core's answer to audio.start. The station must keep the
 // microphone open for WaitForSpeechSeconds before the user starts talking.
 type Ack struct {
+	EndSilenceSeconds    float64
+	NoSpeechSeconds      float64
+	MaxPhraseSeconds     int
 	UtteranceID          string
 	SampleRate           int
 	WaitForSpeechSeconds float64
 }
 
 type Session struct {
-	conn    *websocket.Conn
-	pending string // utterance id after BeginTurn, before SendTurn
+	conn             *websocket.Conn
+	pending          string // owned by the turn's writer
+	preferWAV        bool
+	maxPhraseSeconds int
+	events           chan event
+	readErr          error // published by closing events
+	cancel           context.CancelFunc
+	writeMu          sync.Mutex
+	closeOnce        sync.Once
 }
 
 // Open dials the gateway and completes hello/welcome. Keep the returned
@@ -161,16 +183,21 @@ func (c *Client) Open(ctx context.Context) (*Session, error) {
 	}
 	conn.SetReadLimit(1 << 20)
 
+	caps := []string{"audio_in", "audio_out", "wake_word", "vad", "led"}
+	if c.PreferWAV {
+		caps = append(caps, "audio_url_wav")
+	}
+	_ = conn.SetWriteDeadline(deadline(ctx, 10*time.Second))
 	if err := conn.WriteJSON(hello{
 		Type: "hello", DeviceID: c.DeviceID, Token: c.Token,
 		Kind: "yandexstation", Firmware: c.Firmware, Hardware: c.Hardware,
-		Capabilities: []string{"audio_in", "audio_out", "wake_word", "vad", "led"},
+		Capabilities: caps,
 	}); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("gateway: hello: %w", err)
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(12 * time.Second))
+	_ = conn.SetReadDeadline(deadline(ctx, 12*time.Second))
 	var head event
 	if err := conn.ReadJSON(&head); err != nil {
 		conn.Close()
@@ -184,13 +211,85 @@ func (c *Client) Open(ctx context.Context) (*Session, error) {
 		conn.Close()
 		return nil, fmt.Errorf("gateway: ожидался welcome, получено %q", head.Type)
 	}
-	return &Session{conn: conn}, nil
+	_ = conn.SetReadDeadline(time.Time{})
+	sessionCtx, stopSession := context.WithCancel(ctx)
+	s := &Session{
+		conn: conn, preferWAV: c.PreferWAV, maxPhraseSeconds: c.MaxPhraseSeconds,
+		events: make(chan event, 32), cancel: stopSession,
+	}
+	go s.receive(sessionCtx)
+	go s.heartbeat(sessionCtx)
+	return s, nil
+}
+
+// Keep the sole WebSocket reader running while Luna speaks. Gorilla handles
+// protocol ping/pong from this read loop, including between dialogue turns.
+func (s *Session) receive(ctx context.Context) {
+	defer close(s.events)
+	stop := context.AfterFunc(ctx, func() { _ = s.conn.Close() })
+	defer stop()
+	for {
+		var ev event
+		if err := s.conn.ReadJSON(&ev); err != nil {
+			s.readErr = err
+			s.cancel()
+			return
+		}
+		switch ev.Type {
+		case "listen.ack", "conversation.end", "utterance.drop", "assistant.cancel",
+			"assistant.error", "error", "assistant.reply", "audio.url", "asr.final", "assistant.thinking":
+		default:
+			continue
+		}
+		select {
+		case s.events <- ev:
+		case <-ctx.Done():
+			s.readErr = ctx.Err()
+			return
+		}
+	}
+}
+
+func (s *Session) heartbeat(ctx context.Context) {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.writeJSON(ctx, 5*time.Second, map[string]string{"type": "heartbeat", "status": "online"}); err != nil {
+				s.cancel()
+				_ = s.conn.Close()
+				return
+			}
+		}
+	}
+}
+
+func (s *Session) nextEvent(ctx context.Context) (event, error) {
+	select {
+	case <-ctx.Done():
+		return event{}, ctx.Err()
+	case ev, ok := <-s.events:
+		if !ok {
+			return event{}, s.readErr
+		}
+		return ev, nil
+	}
+}
+
+func (s *Session) writeJSON(ctx context.Context, timeout time.Duration, value any) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_ = s.conn.SetWriteDeadline(deadline(ctx, timeout))
+	return s.conn.WriteJSON(value)
 }
 
 // BeginTurn opens one utterance and waits for listen.ack. It must be called
 // before local capture: the ack carries wait_for_speech_seconds, which tells
 // the station how long the user may take to start talking.
-func (s *Session) BeginTurn(ctx context.Context, followUp bool, conversationID int64) (*Ack, error) {
+func (s *Session) BeginTurn(ctx context.Context, followUp bool, conversationID int64, wakeWord string, wakePrerollSamples int) (*Ack, error) {
 	if s.conn == nil {
 		return nil, errors.New("gateway: сессия закрыта")
 	}
@@ -201,23 +300,28 @@ func (s *Session) BeginTurn(ctx context.Context, followUp bool, conversationID i
 
 	start := audioStart{
 		Type: "audio.start", UtteranceID: id, SampleRate: 16000,
-		Format: "pcm_s16le",
+		Format: "pcm_s16le", MaxPhraseSeconds: s.maxPhraseSeconds,
 	}
 	if followUp {
 		start.FollowUp = true
 		start.ConversationID = conversationID
 	} else {
 		start.Wake = true
+		if wakeWord != "" && wakePrerollSamples >= 8000 {
+			start.WakeIncluded = true
+			start.WakeConfirmation = wakeWord
+			start.WakePrerollSamples = wakePrerollSamples
+		}
 	}
-	_ = s.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	if err := s.conn.WriteJSON(start); err != nil {
+	if err := s.writeJSON(ctx, 10*time.Second, start); err != nil {
 		return nil, fmt.Errorf("gateway: audio.start: %w", err)
 	}
 
-	_ = s.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	ackCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	for {
-		var ev event
-		if err := s.conn.ReadJSON(&ev); err != nil {
+		ev, err := s.nextEvent(ackCtx)
+		if err != nil {
 			return nil, fmt.Errorf("gateway: ожидание listen.ack: %w", err)
 		}
 		if ev.UtteranceID != "" && ev.UtteranceID != id {
@@ -225,16 +329,19 @@ func (s *Session) BeginTurn(ctx context.Context, followUp bool, conversationID i
 		}
 		switch ev.Type {
 		case "listen.ack":
-			_ = s.conn.SetReadDeadline(time.Time{})
 			s.pending = id
 			wait := ev.WaitForSpeechSeconds
 			if wait <= 0 {
 				wait = 10
 			}
+			wait = min(wait, 60)
 			return &Ack{
 				UtteranceID:          id,
 				SampleRate:           ev.SampleRate,
 				WaitForSpeechSeconds: wait,
+				EndSilenceSeconds:    ev.EndSilenceSeconds,
+				NoSpeechSeconds:      ev.NoSpeechSeconds,
+				MaxPhraseSeconds:     ev.MaxPhraseSeconds,
 			}, nil
 		case "conversation.end":
 			if !followUp {
@@ -243,7 +350,7 @@ func (s *Session) BeginTurn(ctx context.Context, followUp bool, conversationID i
 				continue
 			}
 			return nil, &DropError{Reason: firstNonEmpty(ev.Reason, "conversation_end")}
-		case "utterance.drop":
+		case "utterance.drop", "assistant.cancel":
 			return nil, &DropError{Reason: firstNonEmpty(ev.Reason, "unknown")}
 		case "assistant.error", "error":
 			return nil, fmt.Errorf("gateway: %s: %s", firstNonEmpty(ev.Code, "error"), ev.Message)
@@ -263,41 +370,51 @@ func (s *Session) SendTurn(ctx context.Context, pcm []int16) (*Reply, error) {
 	if len(pcm) == 0 {
 		return nil, errors.New("gateway: нет аудио")
 	}
-	if err := s.WriteAudio(pcm); err != nil {
+	if err := s.WriteAudio(ctx, pcm); err != nil {
 		return nil, err
 	}
-	return s.EndAudio(PCMLevel(pcm))
+	return s.EndAudio(ctx, PCMLevel(pcm))
 }
 
-// WriteAudio streams the phrase in 400 ms batches instead of 20 ms frames: the
-// same audio travels in 1/20 of the messages, which matters on a weak link, and
-// the core measures frame length from the payload. Call it while the phrase is
-// still being recorded: the core drops a turn that stays silent for four
-// seconds, so buffering the whole phrase locally and sending it at the end looks
-// like a lost request.
-func (s *Session) WriteAudio(pcm []int16) error {
+// WriteAudio streams PCM during capture. Short batches preserve pauses on
+// Core versions that measure the level once per WebSocket frame.
+func (s *Session) WriteAudio(ctx context.Context, pcm []int16) error {
 	if s.conn == nil {
 		return errors.New("gateway: сессия закрыта")
 	}
-	const chunk = 6400
+	const chunk = 1600 // 100 ms: keep end-of-speech responsive on older Core builds.
 	for off := 0; off < len(pcm); off += chunk {
 		end := min(off+chunk, len(pcm))
-		part := pcm[off:end]
-		buf := make([]byte, 2*len(part))
-		for i, v := range part {
-			binary.LittleEndian.PutUint16(buf[2*i:], uint16(v))
+		if err := s.WriteLead(ctx, pcm[off:end]); err != nil {
+			return err
 		}
-		_ = s.conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
-		if err := s.conn.WriteMessage(websocket.BinaryMessage, buf); err != nil {
-			return fmt.Errorf("gateway: audio: %w", err)
-		}
+	}
+	return nil
+}
+
+// WriteLead keeps the verified speech onset and its pre-roll in one frame.
+// This lets Core see speech immediately even if the listening window has
+// already spent time waiting on the microphone.
+func (s *Session) WriteLead(ctx context.Context, pcm []int16) error {
+	if s.conn == nil {
+		return errors.New("gateway: сессия закрыта")
+	}
+	buf := make([]byte, 2*len(pcm))
+	for i, v := range pcm {
+		binary.LittleEndian.PutUint16(buf[2*i:], uint16(v))
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_ = s.conn.SetWriteDeadline(deadline(ctx, 5*time.Second))
+	if err := s.conn.WriteMessage(websocket.BinaryMessage, buf); err != nil {
+		return fmt.Errorf("gateway: audio: %w", err)
 	}
 	return nil
 }
 
 // FinishTurn sends audio.end without waiting for the answer. Used when the reply
 // has already been read concurrently while the microphone was still streaming.
-func (s *Session) FinishTurn(level float64) error {
+func (s *Session) FinishTurn(ctx context.Context, level float64) error {
 	if s.conn == nil {
 		return errors.New("gateway: сессия закрыта")
 	}
@@ -306,28 +423,42 @@ func (s *Session) FinishTurn(level float64) error {
 	}
 	id := s.pending
 	s.pending = ""
-	_ = s.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	return s.conn.WriteJSON(audioEnd{Type: "audio.end", UtteranceID: id, Level: &level})
+	return s.writeJSON(ctx, 10*time.Second, audioEnd{Type: "audio.end", UtteranceID: id, Level: &level})
 }
 
 // EndAudio closes the utterance and waits for the answer.
-func (s *Session) EndAudio(level float64) (*Reply, error) {
-	if err := s.FinishTurn(level); err != nil {
+func (s *Session) EndAudio(ctx context.Context, level float64) (*Reply, error) {
+	id := s.pending
+	if err := s.FinishTurn(ctx, level); err != nil {
 		return nil, err
 	}
-	return s.ReadReply()
+	readCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
+	return s.ReadReply(readCtx, id, nil)
 }
 
-// ReadReply waits for the answer of the open (or just closed) utterance.
-func (s *Session) ReadReply() (*Reply, error) {
-	if s.conn == nil {
+// AcceptTerminal releases the writer's turn after the Core has closed it.
+func (s *Session) AcceptTerminal() { s.pending = "" }
+
+// ReadReply consumes events for this turn from the session reader.
+func (s *Session) ReadReply(ctx context.Context, id string, onSpeechDone func()) (*Reply, error) {
+	conn := s.conn
+	if conn == nil {
 		return nil, errors.New("gateway: сессия закрыта")
 	}
-	id := s.pending
-	_ = s.conn.SetReadDeadline(time.Now().Add(75 * time.Second))
+	notify := func() {
+		if onSpeechDone != nil {
+			onSpeechDone()
+			onSpeechDone = nil
+		}
+	}
+	var reply *Reply
 	for {
-		var ev event
-		if err := s.conn.ReadJSON(&ev); err != nil {
+		ev, err := s.nextEvent(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("gateway: чтение ответа: %w", err)
 		}
 		if ev.UtteranceID != "" && id != "" && ev.UtteranceID != id {
@@ -335,17 +466,27 @@ func (s *Session) ReadReply() (*Reply, error) {
 		}
 		switch ev.Type {
 		case "assistant.reply":
-			s.pending = ""
-			return &Reply{
+			notify()
+			reply = &Reply{
 				Text:                   strings.TrimSpace(ev.Text),
 				Listen:                 ev.Listen,
 				End:                    ev.End,
 				ConversationID:         parseID(ev.ConversationID),
 				ConversationState:      ev.ConversationState,
 				FollowUpTimeoutSeconds: ev.FollowUpTimeoutSeconds,
-			}, nil
+			}
+			if !s.preferWAV || reply.Text == "" {
+				return reply, nil
+			}
+		case "audio.url":
+			if reply != nil {
+				reply.AudioURL = ev.AudioURL
+				return reply, nil
+			}
 		case "conversation.end":
-			s.pending = ""
+			if reply != nil {
+				return reply, nil
+			}
 			// The core closes the dialogue before/without a reply. This is an
 			// early cancellation, not a normal answer (normal answers arrive as
 			// assistant.reply first).
@@ -355,15 +496,12 @@ func (s *Session) ReadReply() (*Reply, error) {
 				Reason:         firstNonEmpty(ev.Reason, "conversation_end"),
 				ConversationID: parseID(ev.ConversationID),
 			}, nil
-		case "utterance.drop":
-			s.pending = ""
+		case "utterance.drop", "assistant.cancel":
 			return nil, &DropError{Reason: firstNonEmpty(ev.Reason, "unknown")}
 		case "assistant.error", "error":
-			s.pending = ""
 			return nil, fmt.Errorf("gateway: %s: %s", firstNonEmpty(ev.Code, "error"), ev.Message)
-		case "listen.ack", "asr.partial", "asr.final", "assistant.thinking",
-			"audio.url", "audio.done", "assistant.pause", "audio.duck":
-			// Not needed: the station synthesizes and plays its own TTS.
+		case "asr.final", "assistant.thinking":
+			notify()
 		}
 	}
 }
@@ -381,24 +519,11 @@ func PCMLevel(pcm []int16) float64 {
 	return math.Sqrt(sum / float64(len(pcm)))
 }
 
-// AbortTurn closes an open utterance without sending speech. The core sees an
-// empty audio.end and can close the dialogue cleanly; the socket stays usable.
-func (s *Session) AbortTurn(ctx context.Context) error {
-	if s.conn == nil || s.pending == "" {
-		return nil
-	}
-	id := s.pending
-	s.pending = ""
-	level := 0.0
-	_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	return s.conn.WriteJSON(audioEnd{Type: "audio.end", UtteranceID: id, Level: &level})
-}
-
 // Turn is the simple one-shot helper: open the utterance, immediately send
 // the already-captured PCM, and read the reply. Callers that need the ack's
 // wait_for_speech_seconds should use BeginTurn + SendTurn instead.
 func (s *Session) Turn(ctx context.Context, pcm []int16, followUp bool, conversationID int64) (*Reply, error) {
-	if _, err := s.BeginTurn(ctx, followUp, conversationID); err != nil {
+	if _, err := s.BeginTurn(ctx, followUp, conversationID, "", 0); err != nil {
 		return nil, err
 	}
 	return s.SendTurn(ctx, pcm)
@@ -406,13 +531,12 @@ func (s *Session) Turn(ctx context.Context, pcm []int16, followUp bool, conversa
 
 // PlaybackStopped tells the core that our TTS finished. The core then ends
 // the echo window and restores ducked music.
-func (s *Session) PlaybackStopped(ctx context.Context) error {
+func (s *Session) PlaybackStopped(ctx context.Context, reason string) error {
 	if s.conn == nil {
 		return nil
 	}
-	_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	return s.conn.WriteJSON(map[string]any{
-		"type": "playback.stopped", "reason": "finished",
+	return s.writeJSON(ctx, 5*time.Second, map[string]any{
+		"type": "playback.stopped", "reason": reason,
 	})
 }
 
@@ -421,8 +545,7 @@ func (s *Session) EndConversation(ctx context.Context, conversationID int64) err
 	if s.conn == nil {
 		return nil
 	}
-	_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	return s.conn.WriteJSON(map[string]any{
+	return s.writeJSON(ctx, 5*time.Second, map[string]any{
 		"type": "conversation.end", "conversation_id": conversationID,
 	})
 }
@@ -431,11 +554,13 @@ func (s *Session) Close() {
 	if s.conn == nil {
 		return
 	}
-	_ = s.conn.WriteControl(websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
-		time.Now().Add(time.Second))
-	_ = s.conn.Close()
-	s.conn = nil
+	s.closeOnce.Do(func() {
+		_ = s.conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+			time.Now().Add(time.Second))
+		s.cancel()
+		_ = s.conn.Close()
+	})
 }
 
 // Ask is the old one-turn helper, kept for callers that do not need
@@ -460,6 +585,14 @@ func parseID(raw json.RawMessage) int64 {
 	}
 	n, _ := strconv.ParseInt(s, 10, 64)
 	return n
+}
+
+func deadline(ctx context.Context, timeout time.Duration) time.Time {
+	end := time.Now().Add(timeout)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(end) {
+		return limit
+	}
+	return end
 }
 
 func firstNonEmpty(v ...string) string {

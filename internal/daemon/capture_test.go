@@ -1,8 +1,13 @@
 package daemon
 
 import (
+	"context"
 	"math"
 	"testing"
+	"time"
+
+	"github.com/ruslan200065/AthenaAssistantYAM/internal/foreground"
+	"github.com/ruslan200065/AthenaAssistantYAM/internal/spatial"
 )
 
 // tone fills n samples with a sine of the given RMS amplitude (0..1).
@@ -42,16 +47,6 @@ func TestCapGateNeverDeaf(t *testing.T) {
 	}
 }
 
-func TestAmplifyClamps(t *testing.T) {
-	out := amplify([]int16{30000, -30000}, 4)
-	if out[0] != 32767 || out[1] != -32768 {
-		t.Fatalf("amplify did not clamp: %v", out)
-	}
-	if got := amplify([]int16{100, -100}, 1); got[0] != 100 || got[1] != -100 {
-		t.Fatalf("gain 1 must pass samples through: %v", got)
-	}
-}
-
 func TestNormalizeCommandLiftsQuietSpeech(t *testing.T) {
 	out := normalizeCommand(tone(0.01, 16000))
 	var peak int
@@ -66,5 +61,165 @@ func TestNormalizeCommandLiftsQuietSpeech(t *testing.T) {
 	}
 	if peak < 29000 {
 		t.Fatalf("peak=%d, want the phrase lifted to ~30000", peak)
+	}
+}
+
+func TestPhraseEndTreatsSteadyRoomSoundAsSilence(t *testing.T) {
+	phrase := phraseEnd{room: 0.007, foregroundFloor: 0.02}
+	phrase.observe(tone(0.055, 8*voiceFrame))
+	phrase.observe(tone(0.017, 50*voiceFrame))
+	if !phrase.heard() || phrase.quiet < 16000 {
+		t.Fatalf("background kept the command open: voiced=%d quiet=%d", phrase.voiced, phrase.quiet)
+	}
+}
+
+func TestPhraseEndIgnoresTVPeaksBetweenWords(t *testing.T) {
+	phrase := phraseEnd{room: .014, foregroundFloor: .027}
+	phrase.observe(tone(.065, 10*voiceFrame))
+	phrase.observe(tone(.021, 3*voiceFrame))
+	for i := 0; i < 3; i++ {
+		phrase.observe(tone(.04, 2*voiceFrame))
+		phrase.observe(tone(.021, 8*voiceFrame))
+	}
+	if phrase.quiet != 33*voiceFrame {
+		t.Fatalf("TV peaks restarted the silence clock: %d samples", phrase.quiet)
+	}
+	phrase.observe(tone(.044, 5*voiceFrame))
+	if phrase.quiet != 0 {
+		t.Fatalf("continued nearby speech should end the pause: %d samples", phrase.quiet)
+	}
+	phrase.observe(tone(.021, 3*voiceFrame))
+	for i := 0; i < 5; i++ {
+		phrase.observe(tone(.04, 2*voiceFrame))
+		phrase.observe(tone(.021, 8*voiceFrame))
+	}
+	if phrase.quiet < 45*voiceFrame {
+		t.Fatalf("TV kept the turn past the 900 ms silence allowance: %d samples", phrase.quiet)
+	}
+}
+
+func TestPhraseEndKeepsQuietRoomResponse(t *testing.T) {
+	phrase := phraseEnd{room: .002}
+	phrase.observe(tone(.03, 10*voiceFrame))
+	phrase.observe(tone(.001, 20*voiceFrame))
+	phrase.observe(tone(.012, voiceFrame))
+	if phrase.quiet != 0 {
+		t.Fatalf("quiet-room speech should restart silence immediately: %d samples", phrase.quiet)
+	}
+}
+
+func TestTVProfileRequiresTwoMatchingWindows(t *testing.T) {
+	tv := spatial.DelayProfile{Delays: spatial.Delays{0, 1, 1, 1, 1, 0}, Radius: .14}
+	speaker := spatial.Delays{0, -1, -1, -1, -1, 0}
+	tap := &captureTap{tv: &tv, speaker: &speaker}
+	frame := audioChunk{hasDelays: true, direction: directionEvidence{
+		delays: [2]spatial.Delays{tv.Delays, {0, 1.1, 1.09, 1.06, 1, 0}},
+	}}
+	if !tap.fromTV(frame) {
+		t.Fatal("television on the other side of the speaker was not identified")
+	}
+	frame.hasDelays = false
+	if tap.fromTV(frame) {
+		t.Fatal("uncertain direction must leave the audio gate unchanged")
+	}
+	frame.hasDelays = true
+	frame.direction.delays[1] = speaker
+	if tap.fromTV(frame) {
+		t.Fatal("one television window must not mask a transition to speech")
+	}
+	frame.direction.delays[1] = tv.Delays
+	tap.speaker = nil
+	if !tap.fromTV(frame) {
+		t.Fatal("stable television must count as background before a speaker direction is known")
+	}
+	frame.direction.hasAlternate = true
+	if tap.fromTV(frame) {
+		t.Fatal("an alternate source must preserve speech even without a locked speaker")
+	}
+	frame.direction.hasAlternate = false
+	tap.speaker = &tv.Delays
+	if tap.fromTV(frame) {
+		t.Fatal("speech in the television sector must not be suppressed by angle alone")
+	}
+}
+
+func TestSpatialSpeechSurvivesLoudRoomFloor(t *testing.T) {
+	voice := tone(.012, 8*voiceFrame)
+	plain := phraseEnd{room: .03, foregroundFloor: .045}
+	plain.observe(voice)
+	if plain.heard() {
+		t.Fatal("test voice should be below ordinary threshold")
+	}
+	spatiallyConfirmed := phraseEnd{room: .03, foregroundFloor: .045}
+	spatiallyConfirmed.observeAudio(voice, true)
+	if !spatiallyConfirmed.heard() || spatiallyConfirmed.quiet != 0 {
+		t.Fatal("confirmation from another direction should let quiet speech keep the turn open")
+	}
+}
+
+func TestCommandFocusStartsOnConfirmedSpeakerAndFallsBackOnMissingChannels(t *testing.T) {
+	tv := spatial.DelayProfile{Delays: spatial.Delays{-.066, .130, .126, .244, .182, -.014}, Radius: .158}
+	speaker := spatial.Delays{-.055, -.781, -.783, -.714, -.731, -.017}
+	tap := &captureTap{speaker: &speaker, tv: &tv}
+	mono := tone(.05, 512)
+	frame := audioChunk{seq: 1}
+	for i := range frame.mics {
+		frame.mics[i] = tone(.008, len(mono))
+	}
+	if _, focused := tap.commandPCM(frame, mono, false); focused {
+		t.Fatal("unconfirmed source must keep the original PCM")
+	}
+	if out, focused := tap.commandPCM(frame, mono, true); !focused || len(out) != len(mono) || out[250] == mono[250] {
+		t.Fatal("a confirmed speaker must get filtered PCM with an unchanged sample count")
+	}
+	frame.seq++
+	frame.mics = [4][]int16{}
+	if out, focused := tap.commandPCM(frame, mono, true); focused || &out[0] != &mono[0] {
+		t.Fatal("missing aligned channels must fall back to the ordinary channel")
+	}
+}
+
+func TestConfirmedQuietWakeRequiresLocalEvidenceAndRejectsTV(t *testing.T) {
+	pre := make([]int16, 9*16000/10)
+	copy(pre[6*voiceFrame:], tone(.027, 3*voiceFrame))
+	room := foreground.Room{Floor: .013, Upper: .0218}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // The standard wait must never delay this test.
+	tap := &captureTap{d: &Daemon{}, background: room, pre: pre}
+	if !tap.waitForForeground(ctx, .918) || !tap.wakeVoice {
+		t.Fatal("confident quiet wake with sustained acoustic evidence was discarded")
+	}
+	tap.wakeVoice = false
+	if tap.waitForForeground(ctx, .78) {
+		t.Fatal("borderline keyword must keep the standard foreground condition")
+	}
+	tv := spatial.DelayProfile{Delays: spatial.Delays{0, 1, 1, 1, 1, 0}, Radius: .15}
+	tap.d.direction.calibration.TVReference = &tv
+	for i := 0; i < 4; i++ {
+		tap.d.direction.samples = append(tap.d.direction.samples, directionSample{
+			at:          time.Now().Add(-time.Duration(4-i) * 40 * time.Millisecond),
+			Measurement: spatial.Measurement{Delays: tv.Delays},
+		})
+	}
+	if tap.waitForForeground(ctx, .99) {
+		t.Fatal("a stable television source must not pass the quiet wake condition")
+	}
+}
+
+func TestConfidentWakeCanOpenInLoudRoomWithAcousticEvidence(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	room := foreground.Room{Floor: .048, Upper: .25}
+	tap := &captureTap{d: &Daemon{}, background: room, pre: tone(.027, 6*voiceFrame)}
+	if !tap.waitForForeground(ctx, .988) || !tap.wakeVoice {
+		t.Fatal("confirmed quiet cue was rejected by the noisy-room threshold")
+	}
+	tap.wakeVoice = false
+	if tap.waitForForeground(ctx, .90) {
+		t.Fatal("moderate score must still pass the ordinary gate")
+	}
+	tap.pre = make([]int16, 6*voiceFrame)
+	if tap.waitForForeground(ctx, .999) {
+		t.Fatal("high score cannot open a silent recording")
 	}
 }

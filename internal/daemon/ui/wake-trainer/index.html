@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Обучение wake-слова · Афина</title>
+  <link rel="stylesheet" href="trainer.css">
+  <script defer src="trainer.js"></script>
+</head>
+<body>
+  <main>
+    <a id="station-link" href="/">← Панель станции</a>
+    <h1>Обучение wake-слова</h1>
+    <p class="lead">Аудио и обучение остаются в этом браузере. Готовую модель можно скачать и перенести на другую станцию с Афиной.</p>
+    <a id="desktop" href="download.zip">Скачать тренажёр для записи с микрофона через localhost</a>
+    <p id="mic-note" class="hint" hidden>На этой странице браузер разрешает загружать аудиофайлы. Для записи с микрофона откройте тренажёр через HTTPS или на localhost.</p>
+    <div class="card">
+      <label for="word">Слово активации</label>
+      <input id="word" type="text" maxlength="80" autocomplete="off" placeholder="Например, Афина">
+      <div id="groups"></div>
+    </div>
+    <div class="card" id="training">
+      <div class="actions">
+        <label><input id="thorough" type="checkbox"> Расширенное обучение</label>
+        <button class="primary" id="train" type="button" disabled>Обучить на компьютере</button>
+        <button id="dataset" type="button" disabled>Скачать записи</button>
+        <button id="cancel" type="button" hidden>Отменить</button>
+        <span id="progress-label" role="status"></span>
+      </div>
+      <p class="subtle">Расширенный режим проверяет больше вариантов записи и занимает больше времени.</p>
+      <progress id="progress" max="1" hidden></progress>
+      <p id="status" role="status"></p>
+      <div id="results" hidden>
+        <dl id="metrics"></dl>
+        <ul id="notes"></ul>
+        <div class="actions">
+          <a class="button" id="download" download>JSON для Афины</a>
+          <button data-model-export="wakeword" type="button">WakeWord для Афины</button>
+          <button data-model-export="onnx" type="button">ONNX</button>
+          <button data-model-export="tflite" type="button">TFLite</button>
+          <button class="primary" id="install" type="button">Установить на эту станцию</button>
+        </div>
+        <p class="subtle">ONNX и TFLite принимают признаки openWakeWord. Для ESPHome microWakeWord скачайте записи и обучите модель с его входными признаками.</p>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

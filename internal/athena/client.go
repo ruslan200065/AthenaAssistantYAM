@@ -14,9 +14,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ruslan200065/AthenaAssistantYAM/internal/wav"
 )
 
 type Client struct {
@@ -140,6 +143,49 @@ func (c *Client) TTS(ctx context.Context, text, voice string) ([]int16, int, err
 	pcm := make([]int16, len(raw)/2)
 	for i := range pcm {
 		pcm[i] = int16(binary.LittleEndian.Uint16(raw[2*i:]))
+	}
+	return pcm, rate, nil
+}
+
+// FetchReplyWAV fetches the completed WAV announced by the device WebSocket.
+// Core publishes this file directly, without passing the device token.
+func (c *Client) FetchReplyWAV(ctx context.Context, path string) ([]int16, int, error) {
+	base, err := url.Parse(c.BaseURL + "/")
+	if err != nil {
+		return nil, 0, err
+	}
+	target, err := base.Parse(path)
+	if err != nil || target.User != nil || target.Scheme != base.Scheme || !strings.EqualFold(target.Host, base.Host) {
+		return nil, 0, errors.New("athena: invalid reply audio URL")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	client := *c.HTTP
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("athena: reply audio HTTP %d", resp.StatusCode)
+	}
+	const limit = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(raw) > limit {
+		return nil, 0, errors.New("athena: reply audio exceeds 16 MiB")
+	}
+	pcm, rate, err := wav.Decode(raw)
+	if err != nil {
+		return nil, 0, err
+	}
+	if rate < 8000 || rate > 48000 || len(pcm) == 0 {
+		return nil, 0, errors.New("athena: invalid reply WAV")
 	}
 	return pcm, rate, nil
 }

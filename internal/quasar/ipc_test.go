@@ -9,6 +9,28 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
+func TestAlignedMicrophonesRequireMatchingTimestampsAndLengths(t *testing.T) {
+	mono := audioClock{stamp: 42, valid: true}
+	var mics [4][]int16
+	var clocks [4]audioClock
+	for i := range mics {
+		mics[i] = make([]int16, 512)
+		clocks[i] = mono
+	}
+	if !alignedMicrophones(512, mono, mics, clocks) {
+		t.Fatal("aligned channels were rejected")
+	}
+	clocks[3].stamp++
+	if alignedMicrophones(512, mono, mics, clocks) {
+		t.Fatal("misaligned timestamp was accepted")
+	}
+	clocks[3] = mono
+	mics[3] = mics[3][:511]
+	if alignedMicrophones(512, mono, mics, clocks) {
+		t.Fatal("truncated channel was accepted")
+	}
+}
+
 // Frames captured from the stock `maind --cli` / accepted live by maind.
 // A wrong field number or length byte order is silently
 // ignored by maind, so pin the exact bytes.
@@ -58,7 +80,7 @@ func TestReadAudioFrame(t *testing.T) {
 		t.Fatalf("readFrame: member %d err %v", member, err)
 	}
 	inner, _ := protowire.ConsumeBytes(b[1:])
-	name, data, ok := channelData(inner)
+	name, data, _, ok := channelData(inner)
 	if !ok || name != "vqe_0" || !bytes.Equal(data, []byte{1, 0, 0xfe, 0xff}) {
 		t.Fatalf("channelData: %q %x %v", name, data, ok)
 	}

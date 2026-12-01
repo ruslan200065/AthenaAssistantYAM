@@ -1,8 +1,9 @@
-﻿package daemon
+package daemon
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -13,7 +14,7 @@ import (
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/wav"
 )
 
-var errAthenaBusy = errors.New("athena: РїСЂРµРґС‹РґСѓС‰РёР№ Р·Р°РїСЂРѕСЃ РµС‰С‘ РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ")
+var errAthenaBusy = errors.New("athena: предыдущий запрос ещё выполняется")
 
 // athenaSettings returns a snapshot safe to use outside d.mu.
 func (d *Daemon) athenaSettings() Settings {
@@ -26,7 +27,7 @@ func (d *Daemon) athenaSettings() Settings {
 // first turn is a normal wake turn; every reply with listen=true opens a
 // follow-up window on the same gateway session, with the stock listen sound
 // and the LED animation again, until the core ends the dialogue.
-func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
+func (d *Daemon) runAthena(ctx context.Context, wakeWord string, wakeScore float32, focused *wakePreRoll) error {
 	if !d.athenaMu.TryLock() {
 		return errAthenaBusy
 	}
@@ -38,8 +39,12 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	// Buffer the microphone from the wake moment. The core's listen.ack is a
 	// round trip to the server, and speech that happens during it must not be
 	// lost: without the tap a short phrase arrives as silence.
-	tap := d.beginTap()
+	tap := d.beginTap(wakeWord != "")
 	defer tap.close()
+	tap.applyWakePreRoll(focused)
+	if tap.wake && !tap.wakeVoice && tap.background.Noisy() && !tap.waitForForeground(ctx, wakeScore) {
+		return ctx.Err()
+	}
 
 	// Athena owns the ring for the whole turn: the music animation yields at
 	// once, and the panel is cleared before they are allowed back.
@@ -59,29 +64,32 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	ledCtx, ledCancel := context.WithCancel(ctx)
 	defer ledCancel()
 
-	var listenShow *ledShow
-	startListening := func() {
-		if !cfg.LEDFeedback {
-			return
+	var phaseShow *ledShow
+	stopPhase := func() {
+		phaseShow.stop(lc)
+		phaseShow = nil
+	}
+	startPhase := func(mode ledMode, level func() float64) {
+		if cfg.LEDFeedback {
+			stopPhase()
+			var azimuth *float64
+			if mode == ledListen {
+				azimuth = d.direction.listenAzimuth(tap.speaker, tap.wake)
+				if azimuth != nil {
+					log.Printf("led: speaker direction %.0f degrees", *azimuth)
+				}
+			}
+			phaseShow = d.startLEDAnimation(ledCtx, mode, level, false, false, azimuth)
 		}
-		listenShow = d.startLEDAnimation(ledCtx, ledListen, d.micLevelValue, false, false)
 	}
-	stopListening := func() {
-		listenShow.stop(lc)
-		listenShow = nil
-	}
-	defer stopListening()
+	defer stopPhase()
+	startThinking := func() { startPhase(ledThink, nil) }
 
-	// Give feedback before touching the network. Opening the WebSocket to a
-	// remote core used to take 0.4вЂ“1.4 s, and the wake chime only started after
-	// that, which made the wake word feel delayed. The chime is local and short;
-	// it runs while the gateway session is being opened.
-	startListening()
-	// No wake chime: the LED animation already confirms the wake word, and the
-	// microphone is open from this very moment. Quasar also gives wake feedback
-	// with light only. A chime here would sit inside the captured phrase.
+	startPhase(ledListen, d.micLevelValue)
 
 	gw := gateway.New(cfg.AthenaURL, cfg.AthenaToken)
+	gw.PreferWAV = cfg.TTSVoice == ""
+	gw.MaxPhraseSeconds = cfg.RecognizeTimeoutSeconds
 	sess, err := gw.Open(ctx)
 	if err != nil {
 		d.athenaError(ctx, lc, cfg)
@@ -92,201 +100,112 @@ func (d *Daemon) runAthena(ctx context.Context, wakePre []int16) error {
 	// Open the utterance before capturing: listen.ack carries
 	// wait_for_speech_seconds, so the microphone stays open exactly as long as
 	// the core expects instead of an arbitrary local 4 seconds.
-	ack, err := sess.BeginTurn(ctx, false, 0)
+	ack, err := sess.BeginTurn(ctx, false, 0, wakeWord, len(tap.pre))
 	if err != nil {
-		if isWakeLost(err) {
-			d.wakeLost(ctx, cfg)
-			return nil
-		}
-		d.athenaError(ctx, lc, cfg)
-		return err
-	}
-	waitFor := time.Duration(ack.WaitForSpeechSeconds * float64(time.Second))
-	if waitFor <= 0 {
-		waitFor = 10 * time.Second
-	}
-	maxSpeech := time.Duration(cfg.RecognizeTimeoutSeconds) * time.Second
-	if maxSpeech < 10*time.Second {
-		maxSpeech = 10 * time.Second
-	}
-	if maxSpeech > 30*time.Second {
-		maxSpeech = 30 * time.Second
-	}
-	maxCmd := wakeSettle + waitFor + maxSpeech
-	log.Printf("athena: waiting up to %.0f s for speech (ack)", waitFor.Seconds())
-
-	// The listening animation carries the whole capture: the station no longer
-	// guesses the end of the phrase, so there is no separate "thinking" stage
-	// while the user is still speaking (it used to show thinking from the first
-	// syllable, which read as if the assistant had already stopped listening).
-	reply, streamed, err := d.streamTurn(ctx, sess, tap, maxCmd, wakeSettle, time.Time{})
-	tap.close()
-	stopListening()
-	if err != nil {
-		_ = sess.AbortTurn(context.Background())
-		if isWakeLost(err) {
-			d.wakeLost(ctx, cfg)
-			return nil
-		}
-		d.athenaError(ctx, lc, cfg)
-		return err
-	}
-	if reply == nil {
-		log.Printf("athena: no speech recognized")
-		_ = sess.AbortTurn(context.Background())
-		_ = sess.EndConversation(context.Background(), 0)
-		return nil
-	}
-	log.Printf("athena: streamed %.1f s to the core", float64(streamed)/float64(16000))
-	if err != nil {
-		if isWakeLost(err) {
-			d.wakeLost(ctx, cfg)
-			return nil
-		}
-		d.athenaError(ctx, lc, cfg)
-		return err
-	}
-	if reply.Early {
-		// The core closed the dialogue before answering. This is a cancellation
-		// (another station answered, intercom), not normal silence.
-		if reply.Reason == "wake_lost" {
-			d.wakeLost(ctx, cfg)
-			return nil
-		}
-		log.Printf("athena: core ended dialogue early: %s", reply.Reason)
-		d.athenaError(ctx, lc, cfg)
-		return nil
+		tap.close()
+		stopPhase()
+		return d.finishVoiceTurn(ctx, lc, cfg, nil, err)
 	}
 
+	var convID int64
+	var muteUntil time.Time
+	if wakeWord != "" {
+		cueCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		d.playSound(cueCtx, lc, "wake")
+		cancel()
+	}
+	followUpSeconds := 0
+	room := tap.room
+	background := tap.background
+	speaker, tv := tap.speaker, tap.tv
 	for {
-		log.Printf("athena: heard request, reply %q (listen=%v end=%v)", reply.Text, reply.Listen, reply.End)
+		waitSeconds := max(ack.WaitForSpeechSeconds, ack.NoSpeechSeconds)
+		if followUpSeconds > 0 {
+			waitSeconds = min(waitSeconds, float64(followUpSeconds))
+		}
+		log.Printf("athena: listen.ack: wait=%.1fs, no_speech=%.1fs, end_silence=%.1fs", waitSeconds, ack.NoSpeechSeconds, ack.EndSilenceSeconds)
+		wait := time.Duration(waitSeconds * float64(time.Second))
+		commandLimit := time.Duration(cfg.RecognizeTimeoutSeconds) * time.Second
+		if ack.MaxPhraseSeconds > 0 {
+			commandLimit = min(commandLimit, time.Duration(ack.MaxPhraseSeconds)*time.Second)
+		}
+		reply, streamed, err := d.streamTurn(ctx, sess, ack, tap, wait, commandLimit, muteUntil, startThinking)
+		tap.close()
+		if err != nil || reply == nil || reply.Early {
+			stopPhase()
+			if reply != nil && reply.ConversationID != 0 {
+				convID = reply.ConversationID
+			}
+			_ = sess.EndConversation(ctx, convID)
+			return d.finishVoiceTurn(ctx, lc, cfg, reply, err)
+		}
+		log.Printf("athena: streamed %.1f s to the core (listen=%v end=%v)", float64(streamed)/16000, reply.Listen, reply.End)
 		if strings.TrimSpace(reply.Text) != "" {
-			if _, err := d.speakReply(ctx, cfg, reply.Text); err != nil {
-				d.athenaError(ctx, lc, cfg)
-				return err
+			if _, err := d.speakReply(ctx, cfg, reply.Text, reply.AudioURL, stopPhase); err != nil {
+				stopPhase()
+				_ = sess.PlaybackStopped(ctx, "error")
+				return d.finishVoiceTurn(ctx, lc, cfg, nil, err)
 			}
 		}
-		_ = sess.PlaybackStopped(ctx)
-
-		keepListening := reply.Listen && !reply.End
-		newTurn := false
-		if !keepListening && wantsFollowUp(reply.Text) {
-			// The model sometimes ends with an invitation or a question and
-			// [end]. The user hears a prompt and expects to answer it, so keep
-			// the microphone open. If the core already ended the conversation,
-			// open a fresh wake turn instead of a rejected follow-up.
-			log.Printf("athena: reply invites an answer; opening listening turn")
-			keepListening = true
-			newTurn = reply.End
-		}
-		if !keepListening {
-			_ = sess.EndConversation(ctx, reply.ConversationID)
-			return nil
+		stopPhase()
+		if err := sess.PlaybackStopped(ctx, "finished"); err != nil {
+			return d.finishVoiceTurn(ctx, lc, cfg, nil, err)
 		}
 
-		convID := reply.ConversationID
-		startListening()
-		// Buffer before the chime: the tap's pre-roll then ends at the chime
-		// start, so the room sample is clean and the chime itself is muted
-		// below instead of being sent to the recognizer.
-		tap := d.beginTap()
-		chimeAt := time.Now()
-		listenFor := d.playSound(ctx, lc, "listen")
-
-		var ack *gateway.Ack
-		if newTurn {
-			ack, err = sess.BeginTurn(ctx, false, 0)
+		convID = reply.ConversationID
+		if !reply.Listen || reply.End {
+			return sess.EndConversation(ctx, convID)
+		}
+		tap = d.beginTap(false)
+		tap.speaker, tap.tv = speaker, tv
+		tap.background = background // The latest history can contain the station’s own reply.
+		tap.room = room             // The latest history can still contain the station’s TTS.
+		startPhase(ledListen, d.micLevelValue)
+		if cue := d.playSound(ctx, lc, "listen"); cue > 0 {
+			muteUntil = time.Now().Add(cue + 150*time.Millisecond)
 		} else {
-			ack, err = sess.BeginTurn(ctx, true, convID)
+			muteUntil = time.Time{}
 		}
+
+		followUpSeconds = reply.FollowUpTimeoutSeconds
+		ack, err = sess.BeginTurn(ctx, true, convID, "", 0)
 		if err != nil {
 			tap.close()
-			stopListening()
-			if isWakeLost(err) {
-				d.wakeLost(ctx, cfg)
-				return nil
-			}
-			d.athenaError(ctx, lc, cfg)
-			_ = sess.EndConversation(context.Background(), convID)
-			return nil
-		}
-		waitFor := time.Duration(ack.WaitForSpeechSeconds * float64(time.Second))
-		if waitFor <= 0 {
-			waitFor = 10 * time.Second
-		}
-		maxSpeech := time.Duration(cfg.RecognizeTimeoutSeconds) * time.Second
-		if maxSpeech < 10*time.Second {
-			maxSpeech = 10 * time.Second
-		}
-		if maxSpeech > 30*time.Second {
-			maxSpeech = 30 * time.Second
-		}
-		maxCmd := settleFor(listenFor) + waitFor + maxSpeech
-		log.Printf("athena: listening for follow-up (%.0f s, ack)", waitFor.Seconds())
-
-		settle := settleFor(listenFor)
-		muteUntil := chimeAt.Add(listenFor + 150*time.Millisecond)
-		reply, streamed, err = d.streamTurn(ctx, sess, tap, maxCmd, settle, muteUntil)
-		tap.close()
-		stopListening()
-		if err != nil {
-			_ = sess.AbortTurn(context.Background())
-			if ctx.Err() == nil {
-				log.Printf("athena: follow-up capture: %v", err)
-				d.athenaError(ctx, lc, cfg)
-			}
-			_ = sess.EndConversation(context.Background(), convID)
-			return nil
-		}
-		if reply == nil {
-			log.Printf("athena: follow-up window closed, nobody spoke")
-			_ = sess.AbortTurn(context.Background())
-			_ = sess.EndConversation(context.Background(), convID)
-			return nil
-		}
-		log.Printf("athena: streamed follow-up %.1f s", float64(streamed)/float64(16000))
-		if err != nil {
-			if isWakeLost(err) {
-				d.wakeLost(ctx, cfg)
-				return nil
-			}
-			var drop *gateway.DropError
-			if errors.As(err, &drop) {
-				log.Printf("athena: follow-up dropped: %s", drop.Reason)
-			} else {
-				log.Printf("athena: follow-up: %v", err)
-			}
-			d.athenaError(ctx, lc, cfg)
-			_ = sess.EndConversation(context.Background(), convID)
-			return nil
+			stopPhase()
+			_ = sess.EndConversation(ctx, convID)
+			return d.finishVoiceTurn(ctx, lc, cfg, nil, err)
 		}
 	}
 }
 
-// wantsFollowUp recognises answers that ask the person to continue even when
-// the core marked the turn as ended with [end].
-func wantsFollowUp(text string) bool {
-	t := strings.ToLower(strings.TrimSpace(text))
-	if strings.HasSuffix(t, "?") {
-		return true
+func (d *Daemon) finishVoiceTurn(ctx context.Context, lc *luna.Client, cfg Settings, reply *gateway.Reply, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	for _, phrase := range []string{
-		"РіРѕРІРѕСЂРёС‚Рµ", "СЃРєР°Р¶РёС‚Рµ", "СЃР»СѓС€Р°СЋ", "СЏ Р·РґРµСЃСЊ",
-		"С‡РµРј РјРѕРіСѓ РїРѕРјРѕС‡СЊ", "С‡С‚Рѕ РЅСѓР¶РЅРѕ", "С‡С‚Рѕ-РЅРёР±СѓРґСЊ РµС‰С‘", "РїСЂРѕРґРѕР»Р¶Р°Р№С‚Рµ",
-	} {
-		if strings.Contains(t, phrase) {
-			return true
-		}
-	}
-	return false
-}
-
-// isWakeLost reports that another station claimed the wake word. This is a
-// normal handoff, not an error: the app closes quietly and shows an upward
-// animation instead of the red error heartbeat.
-func isWakeLost(err error) bool {
 	var drop *gateway.DropError
-	return errors.As(err, &drop) && drop.Reason == "wake_lost"
+	var reason string
+	if errors.As(err, &drop) {
+		reason = drop.Reason
+	} else if reply != nil && reply.Early {
+		reason = reply.Reason
+	}
+	switch reason {
+	case "wake_lost":
+		d.wakeLost(ctx, cfg)
+		return nil
+	case "no_speech", "no_audio", "empty_audio", "listen_timeout", "speech_timeout", "wake_only", "wake_unconfirmed",
+		"not_addressed", "playback_echo", "intercom_active", "too_quiet", "calibration":
+		log.Printf("athena: listening finished without speech (%s)", reason)
+		return nil
+	}
+	if err == nil && reply == nil {
+		return nil
+	}
+	d.athenaError(ctx, lc, cfg)
+	if err == nil {
+		err = fmt.Errorf("gateway: диалог завершён (%s)", reason)
+	}
+	return err
 }
 
 // wakeLost hands the request over to the other station without an error sound.
@@ -301,7 +220,7 @@ func (d *Daemon) wakeLost(ctx context.Context, cfg Settings) {
 // plus one red heartbeat for 1.5 s, then the panel is turned off. Silence is
 // handled separately and must not use this path.
 func (d *Daemon) athenaError(ctx context.Context, lc *luna.Client, cfg Settings) {
-	d.playSound(context.Background(), lc, "error")
+	d.playSound(ctx, lc, "error")
 	if cfg.LEDFeedback {
 		pulseErrorLED(ctx, lc)
 	}
@@ -315,14 +234,14 @@ func (d *Daemon) AskAthena(ctx context.Context, text string) error {
 	defer d.athenaMu.Unlock()
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return errors.New("athena: РїСѓСЃС‚РѕР№ С‚РµРєСЃС‚")
+		return errors.New("athena: пустой текст")
 	}
 	return d.askAthena(ctx, d.athenaSettings(), text)
 }
 
 func (d *Daemon) askAthena(ctx context.Context, cfg Settings, text string) error {
 	if cfg.AthenaURL == "" || cfg.AthenaToken == "" {
-		return errors.New("athena: СѓРєР°Р¶РёС‚Рµ URL Рё С‚РѕРєРµРЅ СѓСЃС‚СЂРѕР№СЃС‚РІР°")
+		return errors.New("athena: укажите URL и токен устройства")
 	}
 	ac := athena.New(cfg.AthenaURL, cfg.AthenaToken)
 	resp, err := ac.Ask(ctx, text)
@@ -334,21 +253,32 @@ func (d *Daemon) askAthena(ctx context.Context, cfg Settings, text string) error
 		return nil
 	}
 	log.Printf("athena: reply %q (%.0f ms)", resp.Reply, float64(resp.LatencyMS))
-	_, err = d.speakReply(ctx, cfg, resp.Reply)
+	_, err = d.speakReply(ctx, cfg, resp.Reply, "", nil)
 	return err
 }
 
 // speakReply synthesizes the answer, runs the inverted speaking animation for
 // the real playback duration, and waits for Luna to finish playing. The
 // caller can then send playback.stopped to the core and open a follow-up.
-func (d *Daemon) speakReply(ctx context.Context, cfg Settings, reply string) (time.Duration, error) {
+func (d *Daemon) speakReply(ctx context.Context, cfg Settings, reply, audioURL string, beforePlayback func()) (time.Duration, error) {
 	if cfg.MuteReplies {
 		return 0, nil
 	}
 	ac := athena.New(cfg.AthenaURL, cfg.AthenaToken)
-	pcm, rate, err := ac.TTS(ctx, reply, cfg.TTSVoice)
-	if err != nil {
-		return 0, err
+	var pcm []int16
+	var rate int
+	var err error
+	if audioURL != "" {
+		pcm, rate, err = ac.FetchReplyWAV(ctx, audioURL)
+		if err != nil {
+			log.Printf("athena: cannot use Core reply audio: %v", err)
+		}
+	}
+	if len(pcm) == 0 {
+		pcm, rate, err = ac.TTS(ctx, reply, cfg.TTSVoice)
+		if err != nil {
+			return 0, err
+		}
 	}
 	if len(pcm) == 0 {
 		return 0, errors.New("athena: tts returned no audio")
@@ -356,10 +286,13 @@ func (d *Daemon) speakReply(ctx context.Context, cfg Settings, reply string) (ti
 	playFor := time.Duration(len(pcm)) * time.Second / time.Duration(rate)
 	d.muteDetection(playFor + time.Second)
 	lc := luna.New(cfg.LunaURL)
+	if beforePlayback != nil {
+		beforePlayback()
+	}
 
 	var show *ledShow
 	if cfg.LEDFeedback {
-		show = d.startLEDAnimation(ctx, ledSpeak, speechLevel(pcm, rate), false, false)
+		show = d.startLEDAnimation(ctx, ledSpeak, speechLevel(pcm, rate), false, false, nil)
 	}
 	defer show.stop(lc)
 

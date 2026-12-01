@@ -7,4 +7,5 @@ set -eu
 root=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 cd "$root"
 sh build.sh
+sh build-browser-trainer.sh
 python3 scripts/pack.py

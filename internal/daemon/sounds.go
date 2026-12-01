@@ -33,6 +33,9 @@ func (d *Daemon) playSound(ctx context.Context, lc *luna.Client, name string) ti
 	if err != nil || len(b) < 2 {
 		return 0
 	}
+	if name == "wake" {
+		b = b[:min(len(b), soundRate*2*3/10)]
+	}
 	gain := soundGain[name]
 	if gain <= 0 {
 		gain = 0.5
@@ -40,7 +43,11 @@ func (d *Daemon) playSound(ctx context.Context, lc *luna.Client, name string) ti
 	pcm := make([]int16, len(b)/2)
 	for i := range pcm {
 		v := int16(binary.LittleEndian.Uint16(b[2*i:]))
-		pcm[i] = int16(float64(v) * gain)
+		scale := gain
+		if name == "wake" {
+			scale *= min(1, float64(len(pcm)-1-i)/float64(soundRate/50))
+		}
+		pcm[i] = int16(float64(v) * scale)
 	}
 	dur := time.Duration(len(pcm)) * time.Second / soundRate
 	if dur > 0 {

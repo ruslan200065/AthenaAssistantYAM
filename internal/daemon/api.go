@@ -35,6 +35,7 @@ type wordView struct {
 	FalseClips  int       `json:"false_clips"`
 	Created     time.Time `json:"created"`
 	Score       float32   `json:"score"`
+	FocusScore  float32   `json:"focus_score,omitempty"`
 	Actions     []string  `json:"actions,omitempty"`
 	Notes       []string  `json:"notes,omitempty"`
 }
@@ -56,6 +57,7 @@ type stateView struct {
 		Level   float64 `json:"level"`
 		Channel string  `json:"channel"`
 		Muted   bool    `json:"muted"`
+		Focused bool    `json:"focused_wake"`
 	} `json:"audio"`
 	Words  []wordView  `json:"words"`
 	Hits   []*Hit      `json:"hits"`
@@ -65,55 +67,81 @@ type stateView struct {
 
 func (d *Daemon) state() stateView {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	var v stateView
-	v.Station = d.stationName()
 	v.Audio.OK, v.Audio.Error, v.Audio.Level, v.Audio.Channel = d.audioOK, d.audioErr, d.level, d.settings.Channel
 	v.Audio.Muted = d.detMuted || time.Now().Before(d.muteUntil)
+	v.Audio.Focused = d.focusWake.beam != nil
 	v.Words = make([]wordView, 0, len(d.words)) // [] not null for the UI
 	scores := map[string]float32{}
+	focusScores := map[string]float32{}
 	if d.det != nil {
 		for i, id := range d.detWords {
 			scores[id] = d.det.Scores[i]
+			if d.focusWake.detector != nil {
+				focusScores[id] = d.focusWake.detector.Scores[i]
+			}
 		}
 	}
 	for _, w := range d.words {
 		s := d.settings.Words[w.ID]
-		falses, _ := filepath.Glob(filepath.Join(d.wordDir(w.ID), "false-*.wav"))
+		if s == nil {
+			continue
+		}
 		v.Words = append(v.Words, wordView{
-			ID: w.ID, Name: w.Model.Name, Enabled: s != nil && s.Enabled, Sensitivity: s.Sensitivity,
+			ID: w.ID, Name: w.Model.Name, Enabled: s.Enabled, Sensitivity: s.Sensitivity,
 			Threshold: w.Model.Threshold, Recall: w.Model.Recall, FalsePerH: w.Model.FalsePerH,
-			Takes: w.Model.Takes, FalseClips: len(falses), Created: w.Model.Created,
-			Score: scores[w.ID], Notes: w.Model.TrainNotes, Actions: d.actionsFor(w.ID),
+			Takes: w.Model.Takes, Created: w.Model.Created,
+			Score: scores[w.ID], FocusScore: focusScores[w.ID], Notes: w.Model.TrainNotes, Actions: d.actionsFor(w.ID),
 		})
 	}
 	v.Hits = make([]*Hit, len(d.hits))
 	for i, h := range d.hits {
-		v.Hits[len(d.hits)-1-i] = h // newest first
+		snapshot := *h
+		v.Hits[len(d.hits)-1-i] = &snapshot
 	}
 	if e := d.enroll; e != nil {
 		ev := &enrollView{Name: e.Name, HasAmbient: len(e.Ambient) > 0, MinTakes: minTakes,
 			SpeechSecs: float64(len(e.Speech)) / kws.SampleRate,
-			NoiseSecs:  float64(len(e.Noise)) / kws.SampleRate, Takes: []float64{}}
-		for _, t := range e.Takes {
-			s, end, _ := kws.FindSpeech(t)
-			ev.Takes = append(ev.Takes, float64(end-s)/kws.SampleRate)
-		}
+			NoiseSecs:  float64(len(e.Noise)) / kws.SampleRate, Takes: append([]float64{}, e.TakeDurations...)}
 		v.Enroll = ev
 	}
 	v.Train = d.train
+	d.mu.Unlock()
+	v.Station = d.stationName()
+	for i := range v.Words {
+		files, _ := filepath.Glob(filepath.Join(d.wordDir(v.Words[i].ID), "false-*.wav"))
+		v.Words[i].FalseClips = len(files)
+	}
 	return v
 }
 
 // Handler serves the UI and the JSON API.
 func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
+	d.wakeModelRoutes(mux)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(indexHTML)
 	})
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, d.state())
+	})
+	mux.HandleFunc("GET /api/direction", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, d.direction.view())
+	})
+	mux.HandleFunc("POST /api/direction/calibrate", func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Position string `json:"position"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&request); err != nil {
+			httpErr(w, err)
+			return
+		}
+		if err := d.direction.calibrate(r.Context(), request.Position); err != nil {
+			httpErr(w, err)
+			return
+		}
+		writeJSON(w, d.direction.view())
 	})
 	// GET /api/audio-probe samples every channel maind publishes for three
 	// seconds and reports the RMS of each, so a silent channel is obvious.
@@ -175,7 +203,14 @@ func (d *Daemon) Handler() http.Handler {
 			httpErr(w, errors.New("bad id"))
 			return
 		}
+		d.recordingsMu.Lock()
+		defer d.recordingsMu.Unlock()
 		d.mu.Lock()
+		if d.train.Active && d.train.Word == id || d.enroll != nil && d.enroll.ID == id {
+			d.mu.Unlock()
+			httpErr(w, errors.New("идёт запись или обучение этого слова"))
+			return
+		}
 		delete(d.settings.Words, id)
 		d.saveSettings()
 		d.mu.Unlock()
@@ -189,12 +224,8 @@ func (d *Daemon) Handler() http.Handler {
 		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})
-	mux.HandleFunc("POST /api/words/{id}/retrain", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.startTraining(r.PathValue("id")); err != nil {
-			httpErr(w, err)
-			return
-		}
-		writeJSON(w, map[string]bool{"ok": true})
+	mux.HandleFunc("POST /api/words/{id}/retrain", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "Используйте обучение в браузере", http.StatusGone)
 	})
 	mux.HandleFunc("GET /api/hits/{n}", func(w http.ResponseWriter, r *http.Request) {
 		h := d.hit(r.PathValue("n"))
@@ -230,7 +261,7 @@ func (d *Daemon) Handler() http.Handler {
 	mux.HandleFunc("GET /api/stream", d.serveAudio)
 	mux.HandleFunc("POST /api/listen", func(w http.ResponseWriter, r *http.Request) {
 		go func() {
-			if err := d.runAthena(context.Background(), nil); err != nil {
+			if err := d.runAthena(context.Background(), "", 0, nil); err != nil {
 				log.Printf("listen: %v", err)
 			}
 		}()
@@ -419,13 +450,39 @@ func (d *Daemon) Handler() http.Handler {
 		}
 		writeJSON(w, map[string]float64{"level": level})
 	})
-	mux.HandleFunc("POST /api/enroll/train", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.finishEnroll(); err != nil {
+	mux.HandleFunc("POST /api/enroll/train", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "Используйте обучение в браузере", http.StatusGone)
+	})
+	mux.HandleFunc("POST /api/enroll/save", func(w http.ResponseWriter, _ *http.Request) {
+		id, err := d.finishEnroll()
+		if err != nil {
 			httpErr(w, err)
 			return
 		}
-		writeJSON(w, map[string]bool{"ok": true})
+		writeJSON(w, map[string]string{"id": id})
 	})
+	mux.HandleFunc("GET /api/words/{id}/training-audio", func(w http.ResponseWriter, r *http.Request) {
+		name, audio, err := d.savedTrainingAudio(r.PathValue("id"))
+		if err != nil {
+			httpErr(w, err)
+			return
+		}
+		groups := map[string][][]int16{
+			"takes": audio.Takes, "ambient": {audio.Ambient},
+			"speech": {audio.Speech}, "noise": {audio.Noise}, "falseHits": audio.False,
+		}
+		clips := make(map[string][][]byte)
+		for group, recordings := range groups {
+			for _, pcm := range recordings {
+				if len(pcm) != 0 {
+					clips[group] = append(clips[group], wav.Encode(pcm, kws.SampleRate))
+				}
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, map[string]any{"name": name, "clips": clips})
+	})
+	d.browserTrainerRoutes(mux)
 	return withCORS(mux)
 }
 

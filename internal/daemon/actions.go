@@ -56,8 +56,8 @@ func (d *Daemon) actionsFor(id string) []string {
 		if !knownActions[a] || seen[a] {
 			continue
 		}
-		if a == actAlice && d.settings.DryRun {
-			continue // dry run: never wake Alice
+		if a == actAlice && (d.settings.DryRun || d.startListen == nil) {
+			continue
 		}
 		if a == actAthena && d.settings.DryRun {
 			continue // dry run: do not talk to Athena either
@@ -91,12 +91,15 @@ func (d *Daemon) fireActions(h *Hit, actions []string) {
 		switch a {
 		case actAthena:
 			go func() {
-				if err := d.runAthena(context.Background(), h.wakePre); err != nil {
+				if err := d.runAthena(context.Background(), h.Name, h.Score, h.wakePre); err != nil {
 					log.Printf("action athena: %v", err)
 					d.setHitError(h, err.Error())
 				}
 			}()
 		case actAlice:
+			if d.startListen == nil {
+				continue
+			}
 			go func() {
 				if err := d.startListen(aliceWord); err != nil {
 					log.Printf("action alice: %v", err)

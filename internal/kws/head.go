@@ -154,6 +154,7 @@ type TrainConfig struct {
 	NegPerEp   int     // negatives drawn per epoch (all positives every epoch)
 	PosWeight  float32 // loss weight of positives relative to negatives
 	Seed       uint64
+	Workers    int // zero uses the default for offline training
 	OnProgress func(epoch int, loss float64)
 }
 
@@ -190,7 +191,10 @@ func Train(pos, neg []Sample, cfg TrainConfig) (*Head, error) {
 		m[i] = make([]float32, len(p))
 		v[i] = make([]float32, len(p))
 	}
-	workers := max(1, min(runtime.NumCPU()-1, 4))
+	workers := cfg.Workers
+	if workers <= 0 {
+		workers = max(1, min(runtime.NumCPU()-1, 4))
+	}
 	grads := make([]*Head, workers)
 	for i := range grads {
 		grads[i] = newHead(rng)

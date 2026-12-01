@@ -99,7 +99,7 @@ func (d *Daemon) updateAuxLED(ctx context.Context) {
 	}
 	d.stopAuxLEDLocked()
 	d.auxMode = ledMusic
-	d.auxShow = d.startLEDAnimation(ctx, ledMusic, nil, true, true)
+	d.auxShow = d.startLEDAnimation(ctx, ledMusic, nil, true, true, nil)
 }
 
 func showDone(s *ledShow) bool {
