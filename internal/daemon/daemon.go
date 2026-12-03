@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/acoustic"
+	"github.com/ruslan200065/AthenaAssistantYAM/internal/gateway"
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/kws"
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/quasar"
 	"github.com/ruslan200065/AthenaAssistantYAM/internal/wav"
@@ -89,6 +90,12 @@ type Daemon struct {
 	alicedPort  int
 	startListen func(word string) error
 	athenaMu    sync.Mutex // one wake->recognize->ask turn at a time
+
+	connectionMu      sync.Mutex
+	stationSession    *gateway.Session
+	stationCall       *stationCall
+	stationTurnCancel context.CancelFunc
+	stationRunning    bool
 
 	audioMu     sync.Mutex
 	audioCancel context.CancelFunc
@@ -363,6 +370,10 @@ func (d *Daemon) rebuildDetector() error {
 
 // Run streams audio until ctx ends, reconnecting to maind as needed.
 func (d *Daemon) Run(ctx context.Context) {
+	d.connectionMu.Lock()
+	d.stationRunning = true
+	d.connectionMu.Unlock()
+	go d.stationGateway(ctx)
 	go d.auxLEDLoop(ctx)
 	go acoustic.Run(ctx, d.acousticConfig, d.captureAcoustic)
 	backoff := time.Second
@@ -412,6 +423,9 @@ func (d *Daemon) Run(ctx context.Context) {
 }
 
 func (d *Daemon) onAudio(raw []int16, aligned [4][]int16) {
+	if d.sendStationMic(raw) {
+		return
+	}
 	arrived := time.Now()
 	d.direction.markAlignment(len(aligned[0]) != 0)
 	steering := d.direction.wakeSteering(arrived)

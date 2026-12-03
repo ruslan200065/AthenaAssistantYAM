@@ -33,6 +33,23 @@ func (d *Daemon) runAthena(ctx context.Context, wakeWord string, wakeScore float
 	}
 	defer d.athenaMu.Unlock()
 
+	ctx, cancelTurn := context.WithCancel(ctx)
+	defer cancelTurn()
+	d.connectionMu.Lock()
+	persistent, busy := d.stationRunning, d.stationCall != nil
+	if !busy {
+		d.stationTurnCancel = cancelTurn
+	}
+	d.connectionMu.Unlock()
+	if busy {
+		return errAthenaBusy
+	}
+	defer func() {
+		d.connectionMu.Lock()
+		d.stationTurnCancel = nil
+		d.connectionMu.Unlock()
+	}()
+
 	cfg := d.athenaSettings()
 	lc := luna.New(cfg.LunaURL)
 
@@ -87,15 +104,31 @@ func (d *Daemon) runAthena(ctx context.Context, wakeWord string, wakeScore float
 
 	startPhase(ledListen, d.micLevelValue)
 
-	gw := gateway.New(cfg.AthenaURL, cfg.AthenaToken)
-	gw.PreferWAV = cfg.TTSVoice == ""
-	gw.MaxPhraseSeconds = cfg.RecognizeTimeoutSeconds
-	sess, err := gw.Open(ctx)
+	var sess *gateway.Session
+	var err error
+	if persistent {
+		sess, err = d.borrowStationSession(ctx)
+	} else {
+		gw := gateway.New(cfg.AthenaURL, cfg.AthenaToken)
+		gw.PreferWAV = cfg.TTSVoice == ""
+		gw.MaxPhraseSeconds = cfg.RecognizeTimeoutSeconds
+		sess, err = gw.Open(ctx)
+	}
 	if err != nil {
-		d.athenaError(ctx, lc, cfg)
+		if !errors.Is(err, errAthenaBusy) && ctx.Err() == nil {
+			d.athenaError(ctx, lc, cfg)
+		}
 		return err
 	}
-	defer sess.Close()
+	if persistent {
+		defer func() {
+			cleanupCtx, stop := context.WithTimeout(context.Background(), time.Second)
+			defer stop()
+			sess.ResetTurn(cleanupCtx)
+		}()
+	} else {
+		defer sess.Close()
+	}
 
 	// Open the utterance before capturing: listen.ack carries
 	// wait_for_speech_seconds, so the microphone stays open exactly as long as

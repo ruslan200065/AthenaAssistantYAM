@@ -31,6 +31,7 @@ type Client struct {
 	Hardware         string
 	PreferWAV        bool
 	MaxPhraseSeconds int
+	Intercom         bool
 }
 
 func New(baseURL, token string) *Client {
@@ -38,7 +39,7 @@ func New(baseURL, token string) *Client {
 		BaseURL:  strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		Token:    token,
 		DeviceID: "yandexstation_2",
-		Firmware: "athena-yam 0.2.57",
+		Firmware: "athena-yam 0.2.58",
 		Hardware: "yandexstation_2",
 	}
 }
@@ -149,12 +150,27 @@ type Ack struct {
 	WaitForSpeechSeconds float64
 }
 
+type IntercomEvent struct {
+	Type        string `json:"type"`
+	SessionID   int64  `json:"session_id"`
+	Ring        bool   `json:"ring"`
+	PCM         []byte `json:"-"`
+	CommandID   int64  `json:"id"`
+	CommandKind string `json:"kind"`
+	Payload     struct {
+		Text string `json:"text"`
+	} `json:"payload"`
+}
+
 type Session struct {
 	conn             *websocket.Conn
 	pending          string // owned by the turn's writer
 	preferWAV        bool
 	maxPhraseSeconds int
 	events           chan event
+	intercom         chan IntercomEvent
+	done             <-chan struct{}
+	persistent       bool
 	readErr          error // published by closing events
 	cancel           context.CancelFunc
 	writeMu          sync.Mutex
@@ -184,6 +200,9 @@ func (c *Client) Open(ctx context.Context) (*Session, error) {
 	conn.SetReadLimit(1 << 20)
 
 	caps := []string{"audio_in", "audio_out", "wake_word", "vad", "led"}
+	if c.Intercom {
+		caps = append(caps, "intercom")
+	}
 	if c.PreferWAV {
 		caps = append(caps, "audio_url_wav")
 	}
@@ -216,6 +235,7 @@ func (c *Client) Open(ctx context.Context) (*Session, error) {
 	s := &Session{
 		conn: conn, preferWAV: c.PreferWAV, maxPhraseSeconds: c.MaxPhraseSeconds,
 		events: make(chan event, 32), cancel: stopSession,
+		intercom: make(chan IntercomEvent, 64), done: sessionCtx.Done(), persistent: c.Intercom,
 	}
 	go s.receive(sessionCtx)
 	go s.heartbeat(sessionCtx)
@@ -226,19 +246,58 @@ func (c *Client) Open(ctx context.Context) (*Session, error) {
 // protocol ping/pong from this read loop, including between dialogue turns.
 func (s *Session) receive(ctx context.Context) {
 	defer close(s.events)
+	defer close(s.intercom)
 	stop := context.AfterFunc(ctx, func() { _ = s.conn.Close() })
 	defer stop()
 	for {
-		var ev event
-		if err := s.conn.ReadJSON(&ev); err != nil {
+		kind, data, err := s.conn.ReadMessage()
+		if err != nil {
 			s.readErr = err
 			s.cancel()
 			return
+		}
+		if kind == websocket.BinaryMessage {
+			if s.persistent && len(data) == 640 {
+				select {
+				case s.intercom <- IntercomEvent{PCM: data}:
+				default:
+				}
+			}
+			continue
+		}
+		var ev event
+		if err := json.Unmarshal(data, &ev); err != nil {
+			s.readErr = err
+			s.cancel()
+			return
+		}
+		if s.persistent && (strings.HasPrefix(ev.Type, "intercom.") || ev.Type == "command") {
+			var call IntercomEvent
+			if json.Unmarshal(data, &call) == nil {
+				select {
+				case s.intercom <- call:
+				default:
+					s.readErr = errors.New("gateway: intercom queue full")
+					s.cancel()
+					return
+				}
+			}
+			continue
 		}
 		switch ev.Type {
 		case "listen.ack", "conversation.end", "utterance.drop", "assistant.cancel",
 			"assistant.error", "error", "assistant.reply", "audio.url", "asr.final", "assistant.thinking":
 		default:
+			continue
+		}
+		if s.persistent {
+			select {
+			case s.events <- ev:
+			default:
+				s.readErr = errors.New("gateway: dialogue queue full")
+				s.cancel()
+				return
+			}
 			continue
 		}
 		select {
@@ -248,6 +307,20 @@ func (s *Session) receive(ctx context.Context) {
 			return
 		}
 	}
+}
+
+func (s *Session) Done() <-chan struct{}                { return s.done }
+func (s *Session) IntercomEvents() <-chan IntercomEvent { return s.intercom }
+
+func (s *Session) IntercomControl(ctx context.Context, action string, id int64) error {
+	return s.writeJSON(ctx, 2*time.Second, map[string]any{"type": "intercom." + action, "session_id": id})
+}
+
+func (s *Session) WriteIntercom(ctx context.Context, frame []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_ = s.conn.SetWriteDeadline(deadline(ctx, time.Second))
+	return s.conn.WriteMessage(websocket.BinaryMessage, frame)
 }
 
 func (s *Session) heartbeat(ctx context.Context) {
@@ -438,6 +511,20 @@ func (s *Session) EndAudio(ctx context.Context, level float64) (*Reply, error) {
 }
 
 // AcceptTerminal releases the writer's turn after the Core has closed it.
+func (s *Session) ResetTurn(ctx context.Context) {
+	if s.pending == "" {
+		return
+	}
+	s.pending = ""
+	_ = s.writeJSON(ctx, time.Second, map[string]string{"type": "conversation.end"})
+}
+
+func (s *Session) CommandResult(ctx context.Context, id int64, status, message string) error {
+	return s.writeJSON(ctx, 2*time.Second, map[string]any{
+		"type": "command.ack", "id": id, "status": status, "error": message,
+	})
+}
+
 func (s *Session) AcceptTerminal() { s.pending = "" }
 
 // ReadReply consumes events for this turn from the session reader.
